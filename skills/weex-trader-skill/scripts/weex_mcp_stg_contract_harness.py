@@ -50,7 +50,7 @@ _IDENTITY_KEYS = {
     "trade_update_leverage": ({"symbol"},),
     "trade_set_margin_mode": ({"symbol"},),
     "trade_cancel_open_orders": ({"scope", "symbol", "order_kind"},),
-    "trade_close_positions": ({"scope", "position_id"},),
+    "trade_close_positions": ({"scope", "position_id"}, {"scope", "position_id", "symbol"}),
     "trade_place_conditional_order": ({"client_algo_id"},),
     "trade_place_tp_sl": ({"client_algo_id"},),
     "trade_cancel_conditional_order": ({"order_id"},),
@@ -194,6 +194,10 @@ def _preflight(
             or (case.get("allow_scoped_noop") and tool != "trade_cancel_open_orders")
         ):
             return False
+        if tool == "trade_close_positions" and "symbol" in expected:
+            # The typed receipt binds the symbol at the top level and the exact ID in its one item.
+            if case.get("expected_items") != [{"scope": "position", "position_id": expected["position_id"]}]:
+                return False
         if "expected_items" in case:
             items = case["expected_items"]
             exact_fields = {"position_id"} if tool == "trade_close_positions" else {"order_id", "client_order_id"}

@@ -430,6 +430,55 @@ class OfflineStgGateTests(unittest.TestCase):
                 self.assertEqual(result["stop_reason"], "preflight_failed")
                 self.assertEqual(result["dispatch_counts"], {"seed": 0, "test": 0, "cleanup": 0})
 
+    def test_exact_close_symbol_requires_same_position_and_zero_read_back(self) -> None:
+        harness = self.harness()
+        target = {"scope": "position", "position_id": "12"}
+        with_symbol = {**target, "symbol": "BTCUSDT"}
+        base = {
+            "case_id": "exact-close", "owner": OWNER, "profile": PROFILE,
+            "market": "futures", "phase": "test", "tool_name": "trade_close_positions",
+            "expected_identity": with_symbol, "expected_items": [target],
+            "expected_state": {"size": "0"},
+        }
+        for name, case, receipt_identity, receipt_item, observed, size, stop, count in (
+            ("exact", base, with_symbol, target, with_symbol, "0", None, 1),
+            ("existing no symbol", {**base, "expected_identity": target}, target, target, target, "0", None, 1),
+            ("wrong receipt symbol", base, {**with_symbol, "symbol": "ETHUSDT"}, target,
+             with_symbol, "0", "unproved_identity", 1),
+            ("wrong affected position", base, with_symbol, {**target, "position_id": "13"},
+             with_symbol, "0", "unproved_items", 1),
+            ("wrong read-back identity", base, with_symbol, target, {**with_symbol, "position_id": "13"},
+             "0", "read_back_unproved", 1),
+            ("position remains open", base, with_symbol, target, with_symbol, "1", "read_back_unproved", 1),
+            ("unbound affected position", {**base, "expected_items": [{**target, "position_id": "13"}]},
+             with_symbol, target, with_symbol, "0", "preflight_failed", 0),
+            ("symbol scope", {**base, "expected_identity": {"scope": "symbol", "symbol": "BTCUSDT"}},
+             with_symbol, target, with_symbol, "0", "preflight_failed", 0),
+            ("all positions", {**base, "expected_identity": {"scope": "all"}},
+             with_symbol, target, with_symbol, "0", "preflight_failed", 0),
+        ):
+            with self.subTest(case=name):
+                def dispatch(_case):
+                    return harness._fake_dispatch({
+                        **base, "expected_identity": receipt_identity, "expected_items": [receipt_item],
+                    })
+
+                def read_back(_case, _result):
+                    return {
+                        "complete": True, "matches": True, "market": "futures", "identity": observed,
+                        "state": {"size": size}, "affected_identities": [target],
+                    }
+
+                result = harness.run_offline_gate(
+                    profile=PROFILE, owner=OWNER, spot_base_url=SPOT, futures_base_url=FUTURES,
+                    cases=[case], budgets={"seed": 0, "test": 1, "cleanup": 0},
+                    dispatch=dispatch, read_back=read_back,
+                    baseline=lambda: {"complete": True, "clean": True, "snapshot_digest": BASELINE_DIGEST},
+                )
+                self.assertEqual(result["stop_reason"], stop)
+                self.assertIs(result["ok"], stop is None)
+                self.assertEqual(result["dispatch_counts"], {"seed": 0, "test": count, "cleanup": 0})
+
 
 if __name__ == "__main__":
     unittest.main()
