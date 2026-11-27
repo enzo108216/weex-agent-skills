@@ -355,6 +355,81 @@ class OfflineStgGateTests(unittest.TestCase):
         all_case = {**scope_case, "expected_identity": {"scope": "all", "order_kind": "normal"}}
         self.assertNoDispatch(*self.exercise(cases=[all_case], budgets=budget, scoped_noop=0))
 
+    def spot_batch_gate(self, expected, returned, cleanup, *, observed=None, market="spot"):
+        harness = self.harness()
+        order_ids = ["41", "42"]
+        placement = {
+            "case_id": "spot-batch", "owner": OWNER, "profile": PROFILE, "market": market,
+            "phase": "test", "tool_name": "trade_place_batch_orders",
+            "expected_identity": expected, "expected_state": {"statuses": ["NEW", "NEW"]},
+        }
+        cancellation = {
+            **placement, "case_id": "exact-cleanup", "phase": "cleanup", "cleanup_of": "spot-batch",
+            "tool_name": "trade_cancel_batch_orders", "expected_identity": cleanup,
+            "expected_state": {"statuses": ["CANCELED", "CANCELED"]},
+        }
+
+        def dispatch(case):
+            if case["phase"] == "test":
+                return harness._fake_dispatch({**case, "expected_identity": returned})
+            return harness._fake_dispatch(case)
+
+        def read_back(case, _result):
+            return {
+                "complete": True, "matches": True, "market": market,
+                "identity": (returned if observed is None else observed) if case["phase"] == "test" else cleanup,
+                "state": {"statuses": ["NEW", "NEW"] if case["phase"] == "test" else ["CANCELED", "CANCELED"]},
+                "upstream_order_ids": order_ids,
+            }
+
+        return harness.run_offline_gate(
+            profile=PROFILE, owner=OWNER, spot_base_url=SPOT, futures_base_url=FUTURES,
+            cases=[placement, cancellation], budgets={"seed": 0, "test": 1, "cleanup": 1},
+            dispatch=dispatch, read_back=read_back,
+            baseline=lambda: {"complete": True, "clean": True, "snapshot_digest": BASELINE_DIGEST},
+        )
+
+    def test_spot_batch_matches_each_expected_symbol_before_numeric_cleanup(self) -> None:
+        cleanup = [{"order_id": "41"}, {"order_id": "42"}]
+        for fields in ((), (0,), (0, 1)):
+            with self.subTest(legs_with_symbol=fields):
+                expected = [
+                    {"client_order_id": key, **({"symbol": "BTCUSDT"} if i in fields else {})}
+                    for i, key in enumerate(("test-a", "test-b"))
+                ]
+                result = self.spot_batch_gate(expected, deepcopy(expected), cleanup)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["dispatch_counts"], {"seed": 0, "test": 1, "cleanup": 1})
+
+    def test_spot_batch_symbol_or_numeric_cleanup_mismatch_stops_before_cleanup(self) -> None:
+        expected = [{"client_order_id": name, "symbol": "BTCUSDT"} for name in ("test-a", "test-b")]
+        cleanup = [{"order_id": "41"}, {"order_id": "42"}]
+        changed = [dict(expected[0], symbol="ETHUSDT"), expected[1]]
+        for returned, observed, identifiers, reason in (
+            (changed, None, cleanup, "unproved_items"),
+            ([{"client_order_id": "test-a"}, expected[1]], None, cleanup, "unproved_items"),
+            (expected, changed, cleanup, "read_back_unproved"),
+            (expected, None, [{"order_id": "41"}, {"order_id": "99"}], "cleanup_ownership_unproved"),
+        ):
+            with self.subTest(reason=reason, returned=returned):
+                result = self.spot_batch_gate(expected, returned, identifiers, observed=observed)
+                self.assertEqual(result["stop_reason"], reason)
+                self.assertEqual(result["dispatch_counts"], {"seed": 0, "test": 1, "cleanup": 0})
+
+    def test_spot_batch_requires_one_symbol_unique_client_ids_and_numeric_cleanup(self) -> None:
+        expected = [{"client_order_id": "test-a", "symbol": "BTCUSDT"}, {"client_order_id": "test-b"}]
+        cleanup = [{"order_id": "41"}, {"order_id": "42"}]
+        for market, expected_legs, identifiers in (
+            ("spot", [expected[0], dict(expected[1], symbol="ETHUSDT")], cleanup),
+            ("spot", [expected[0], {"client_order_id": "test-a"}], cleanup),
+            ("spot", expected, [{"client_order_id": "test-b"}]),
+            ("futures", expected, cleanup),
+        ):
+            with self.subTest(market=market, expected=expected_legs, cleanup=identifiers):
+                result = self.spot_batch_gate(expected_legs, expected_legs, identifiers, market=market)
+                self.assertEqual(result["stop_reason"], "preflight_failed")
+                self.assertEqual(result["dispatch_counts"], {"seed": 0, "test": 0, "cleanup": 0})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -88,14 +88,22 @@ def _identities(value: dict[str, str] | list[dict[str, str]]) -> list[dict[str, 
     return value if isinstance(value, list) else [value]
 
 
-def _valid_case_identity(tool: str, expected: Any) -> bool:
+def _valid_case_identity(tool: str, expected: Any, *, market: str) -> bool:
     if isinstance(expected, list) != (tool in _BATCH):
         return False
     entries = _identities(expected)
+    spot_batch_placement = tool == "trade_place_batch_orders" and market == "spot"
+    allowed_keys = _IDENTITY_KEYS[tool]
+    if spot_batch_placement:
+        allowed_keys += ({"client_order_id", "symbol"},)
     if not entries or not all(
-        _identity(entry) and set(entry) in _IDENTITY_KEYS[tool] for entry in entries
+        _identity(entry) and set(entry) in allowed_keys for entry in entries
     ) or not _unique_identities(entries):
         return False
+    if spot_batch_placement:
+        clients = {entry["client_order_id"] for entry in entries}
+        symbols = {entry["symbol"] for entry in entries if "symbol" in entry}
+        return len(clients) == len(entries) and len(symbols) <= 1
     if tool in _BATCH:
         return all(set(entry) == set(entries[0]) for entry in entries)
     if tool == "trade_cancel_open_orders":
@@ -180,7 +188,7 @@ def _preflight(
             or case["profile"] != profile or tool not in DIRECT_ACTIONS or phase not in _PHASES
             or case["market"] not in ("spot", "futures")
             or (case["market"] == "spot" and tool not in _SPOT_ACTIONS)
-            or not _valid_case_identity(tool, expected)
+            or not _valid_case_identity(tool, expected, market=case["market"])
             or not _valid_state(case, case["expected_state"])
             or type(case.get("allow_scoped_noop", False)) is not bool
             or (case.get("allow_scoped_noop") and tool != "trade_cancel_open_orders")
@@ -208,9 +216,12 @@ def _preflight(
             ):
                 return False
             original_ids = _identities(original["expected_identity"])
+            requires_exchange_ids = any("symbol" in identity for identity in original_ids)
             for identity in _identities(expected):
                 target = (link, frozenset(identity.items()))
-                if ("client_order_id" in identity and identity not in original_ids) or target in targets:
+                if "client_order_id" in identity and (requires_exchange_ids or identity not in original_ids):
+                    return False
+                if target in targets:
                     return False
                 targets.add(target)
         elif "cleanup_of" in case:
