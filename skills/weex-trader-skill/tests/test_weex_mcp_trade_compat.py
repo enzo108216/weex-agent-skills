@@ -171,7 +171,7 @@ class TradeMappingContractTests(unittest.TestCase):
         ).hexdigest()
         self.assertEqual(
             capabilities_digest,
-            "58263d19781b12a6920fd6d34d37bf1a956ba752c197d5721f0aea89a168bbda",
+            "3343fdac5d5149619740dc5f8657bb52f4ec1e665e61f2c9d4dc48bd760d6cbb",
         )
 
 
@@ -536,6 +536,8 @@ class McpTradeCompatTests(unittest.TestCase):
         self.assertEqual(gateway.calls, [])
         self.assertEqual(kernel.intent["intent_version"], 2)
         self.assertEqual(kernel.intent["state"], "UNCLAIMED")
+        self.assertNotIn("order", result["summary"])
+        self.assertNotIn("tp_sl", result["summary"])
         self.assertEqual(
             kernel.intent["prepared_mutation"],
             result["preview"]["prepared_mutation"],
@@ -617,7 +619,7 @@ class McpTradeCompatTests(unittest.TestCase):
                 {
                     "symbol": "BTCUSDT",
                     "marginType": "ISOLATED",
-                    "isolatedLongLeverage": 5,
+                    "isolatedLongLeverage": "5.00",
                     "isolatedShortLeverage": 6,
                 },
                 "trade_update_leverage",
@@ -629,7 +631,7 @@ class McpTradeCompatTests(unittest.TestCase):
             ),
             (
                 "account.adjust_position_margin_trade",
-                {"isolatedPositionId": 7, "amount": 10, "type": 1},
+                {"isolatedPositionId": 7, "amount": "10.00", "type": 1},
                 "trade_adjust_position_margin",
                 {"isolated_position_id": "7", "amount": "10", "adjustment": "increase"},
             ),
@@ -1287,6 +1289,198 @@ class McpTradeCompatTests(unittest.TestCase):
         self.assertEqual(result["trade_status"], "ACCEPTED")
         self.assertEqual(gateway.calls, [])
         self.assertEqual(kernel.reconciliation_calls, [])
+
+    def _unresolved_archive_fixture(self, *, manual_review=False):
+        import weex_order_intent_state as intent_state
+
+        gateway = FakeGateway()
+        facade = self.trade.McpTradeFacade(
+            settings=self.settings,
+            gateway_factory=lambda **_kwargs: gateway,
+            client_id_factory=lambda: "archive-client-1",
+            clock=lambda: 500,
+        )
+        if manual_review:
+            original_prepare = gateway.prepare_mutation
+
+            def prepare(tool_name, arguments):
+                prepared = original_prepare(tool_name, arguments)
+                prepared["reconciliation_template"] = {
+                    "strategy": "manual_review", "reason": "dynamic_execution_set",
+                    "selector": {"market": "spot", "scope": "symbol", "order_kind": "normal", "symbol": "BTCUSDT"},
+                    "identity": {"scope": "symbol", "order_kind": "normal"}, "completeness": "unprovable",
+                }
+                return prepared
+
+            gateway.prepare_mutation = prepare
+            preview = self.preview(
+                facade, "spot.order.cancel_symbol_orders", {}, product="spot", query={"symbol": "BTCUSDT"},
+            )
+            gateway.reconciliation_status = "MANUAL_REVIEW_REQUIRED"
+        else:
+            preview = self.preview(
+                facade, "spot.order.place_order",
+                {"symbol": "BTCUSDT", "side": "BUY", "type": "MARKET", "quantity": "1"},
+                product="spot",
+            )
+        current = intent_state.load_manual_intent(now_ms=500)
+        grant = gateway.build_execution_grant(current["prepared_mutation"], grant_id="archive-grant", issued_at=600)
+        current = intent_state.confirm_and_issue_intent(
+            expected_intent_id=preview["intent_id"], expected_prepared_artifact_digest=preview["risk_signature"],
+            execution_grant=grant, confirmed_at=600,
+        )
+        current["grant"]["claim_id"] = "archive-claim"
+        unknown = intent_state._terminalized_intent(
+            current, terminal_state="REVIEW_REQUIRED", outcome_digest="sha256:" + "3" * 64,
+        )
+        intent_state._atomic_write_json(intent_state.intent_path(), unknown)
+        original_reconcile = gateway.reconcile_mutation
+        gateway.archive_candidate = None if manual_review else {
+            "order_id": "123", "client_order_id": "archive-client-1", "symbol": "BTCUSDT", "status": "NEW",
+        }
+        gateway.archive_evidence = (
+            {"kind": "manual", "digest": "sha256:" + "8" * 64} if manual_review else None
+        )
+
+        def reconcile(prepared, *, now_ms):
+            result = original_reconcile(prepared, now_ms=now_ms)
+            if gateway.archive_candidate is not None:
+                result["archive_candidate"] = copy.deepcopy(gateway.archive_candidate)
+            if gateway.archive_evidence is not None:
+                result["archive_evidence"] = copy.deepcopy(gateway.archive_evidence)
+            return result
+
+        gateway.reconcile_mutation = reconcile
+        return intent_state, facade, gateway, preview
+
+    def test_archive_unresolved_requires_same_fresh_candidate_and_preserves_unknown(self) -> None:
+        intent_state, facade, gateway, preview = self._unresolved_archive_fixture()
+        intent_id = preview["intent_id"]
+        facade._clock = lambda: 700
+        review = facade.reconcile_intent(intent_id)
+        self.assertEqual(review["archive_preview"]["candidate"], gateway.archive_candidate)
+        review_digest = review["archive_preview"]["archive_digest"]
+        self.assertTrue(review["review_required"])
+        with self.assertRaises(intent_state.IntentStateError):
+            intent_state.ensure_manual_intent_slot_available(now_ms=701)
+
+        facade._clock = lambda: 800
+        gateway.archive_candidate["order_id"] = "456"
+        rejected = facade.archive_unresolved_intent(intent_id, archive_digest=review_digest)
+        self.assertFalse(rejected["ok"])
+        self.assertEqual(intent_state.load_terminal_audit_records(), [])
+        with self.assertRaises(intent_state.IntentStateError):
+            intent_state.ensure_manual_intent_slot_available(now_ms=801)
+
+        gateway.archive_candidate["order_id"] = "123"
+        facade._clock = lambda: 900
+        archived = facade.archive_unresolved_intent(intent_id, archive_digest=review_digest)
+        self.assertTrue(archived["ok"])
+        self.assertEqual(archived["archive_status"], "ARCHIVED_UNRESOLVED")
+        self.assertEqual(archived["trade_status"], "REVIEW_REQUIRED")
+        [audit] = intent_state.load_terminal_audit_records()
+        self.assertEqual(audit["audit_version"], 2)
+        self.assertEqual(audit["intent"]["reconciliation"]["status"], "UNRESOLVED")
+        self.assertEqual(audit["intent"]["grant"]["state"], "REVIEW_REQUIRED")
+        self.assertEqual(audit["manual_archive"]["archive_digest"], review_digest)
+        intent_state.ensure_manual_intent_slot_available(now_ms=901)
+        repeated = facade.archive_unresolved_intent(intent_id, archive_digest=review_digest)
+        self.assertEqual(repeated["archive_status"], "ARCHIVED_UNRESOLVED")
+        self.assertEqual(intent_state.load_terminal_audit_records(), [audit])
+        self.assertEqual(len(gateway.reconciliations), 3)
+        self.assertEqual(gateway.calls, [])
+
+    def test_archive_manual_review_preserves_the_unknown_and_requires_matching_fresh_evidence(self) -> None:
+        intent_state, facade, gateway, preview = self._unresolved_archive_fixture(manual_review=True)
+        intent_id = preview["intent_id"]
+        facade._clock = lambda: 700
+        review = facade.reconcile_intent(intent_id)
+        self.assertTrue(review["review_required"])
+        archive = review["archive_preview"]
+        digest = archive["archive_digest"]
+        evidence = gateway.archive_evidence
+        self.assertEqual(archive["evidence"], evidence)
+        self.assertNotIn("candidate", archive)
+        self.assertEqual(intent_state.load_terminal_audit_records(), [])
+
+        facade._clock = lambda: 800
+        for fields in ({"profile_id": "different-id"}, {"spot_base_url": "https://api.weex.com"}):
+            with self.subTest(fields=fields):
+                other = self.trade.McpTradeFacade(
+                    settings=type(self.settings)(**{**vars(self.settings), **fields}),
+                    gateway_factory=lambda **_kwargs: gateway, clock=lambda: 800,
+                )
+                self.assertFalse(other.archive_unresolved_intent(intent_id, archive_digest=digest)["ok"])
+        self.assertEqual(len(gateway.reconciliations), 1)
+        self.assertFalse(facade.archive_unresolved_intent(intent_id, archive_digest="sha256:" + "0" * 64)["ok"])
+        for changed in (None, {**evidence, "digest": "sha256:" + "1" * 64}):
+            gateway.archive_evidence = changed
+            self.assertFalse(facade.archive_unresolved_intent(intent_id, archive_digest=digest)["ok"])
+        gateway.archive_evidence = evidence
+        with mock.patch.object(intent_state, "_fsync_directory", side_effect=OSError("fixture sync failure")):
+            self.assertFalse(facade.archive_unresolved_intent(intent_id, archive_digest=digest)["ok"])
+        self.assertEqual(intent_state.load_terminal_audit_records(), [])
+        with self.assertRaises(intent_state.IntentStateError):
+            intent_state.ensure_manual_intent_slot_available(now_ms=801)
+
+        facade._clock = lambda: 900
+        archived = facade.archive_unresolved_intent(intent_id, archive_digest=digest)
+        self.assertEqual(archived["archive_status"], "ARCHIVED_UNRESOLVED")
+        self.assertEqual(archived["trade_status"], "REVIEW_REQUIRED")
+        [audit] = intent_state.load_terminal_audit_records()
+        self.assertEqual(audit["audit_version"], 3)
+        self.assertEqual(audit["manual_archive"], {"archive_digest": digest, "evidence": evidence})
+        self.assertEqual(audit["intent"]["grant"]["state"], "REVIEW_REQUIRED")
+        self.assertEqual(audit["intent"]["reconciliation"]["status"], "MANUAL_REVIEW_REQUIRED")
+        intent_state.ensure_manual_intent_slot_available(now_ms=901)
+        self.assertFalse(facade.confirm_intent(
+            intent_id=intent_id, prepared_artifact_digest=preview["risk_signature"],
+        )["ok"])
+        self.assertEqual(gateway.calls, [])
+
+    def test_archive_unresolved_cannot_release_without_fresh_evidence_or_durable_audit(self) -> None:
+        intent_state, facade, gateway, preview = self._unresolved_archive_fixture()
+        intent_id = preview["intent_id"]
+        facade._clock = lambda: 700
+        review_digest = facade.reconcile_intent(intent_id)["archive_preview"]["archive_digest"]
+        facade._clock = lambda: 800
+        candidate = gateway.archive_candidate
+        gateway.archive_candidate = None
+        self.assertFalse(facade.archive_unresolved_intent(intent_id, archive_digest=review_digest)["ok"])
+        gateway.archive_candidate = candidate
+        with mock.patch.object(intent_state, "_fsync_directory", side_effect=OSError("fixture sync failure")):
+            self.assertFalse(facade.archive_unresolved_intent(intent_id, archive_digest=review_digest)["ok"])
+        with self.assertRaises(intent_state.IntentStateError):
+            intent_state.ensure_manual_intent_slot_available(now_ms=801)
+        self.assertEqual(intent_state.load_terminal_audit_records(), [])
+        self.assertEqual(gateway.calls, [])
+
+    def test_archive_unresolved_does_not_release_an_unsynced_journal_remnant(self) -> None:
+        intent_state, facade, gateway, preview = self._unresolved_archive_fixture()
+        intent_id = preview["intent_id"]
+        facade._clock = lambda: 700
+        review_digest = facade.reconcile_intent(intent_id)["archive_preview"]["archive_digest"]
+        facade._clock = lambda: 800
+
+        with (
+            mock.patch.object(intent_state.os, "fsync", side_effect=OSError("fixture file sync failure")),
+            mock.patch.object(intent_state.os, "ftruncate", side_effect=OSError("fixture rollback failure")),
+        ):
+            self.assertFalse(facade.archive_unresolved_intent(intent_id, archive_digest=review_digest)["ok"])
+            remnant = json.loads(intent_state.audit_path().read_text(encoding="utf-8"))
+            self.assertEqual(remnant["audit_version"], 2)
+            with self.assertRaises(intent_state.IntentStateError):
+                intent_state.ensure_manual_intent_slot_available(now_ms=801)
+            self.assertFalse(facade.archive_unresolved_intent(intent_id, archive_digest=review_digest)["ok"])
+
+        with mock.patch.object(intent_state, "_fsync_directory", side_effect=OSError("fixture directory sync failure")):
+            with self.assertRaises(intent_state.IntentStateError):
+                intent_state.ensure_manual_intent_slot_available(now_ms=802)
+
+        intent_state.ensure_manual_intent_slot_available(now_ms=803)
+        self.assertEqual(intent_state.load_manual_intent(now_ms=804)["reconciliation"]["status"], "UNRESOLVED")
+        self.assertEqual(len(intent_state.load_terminal_audit_records()), 1)
+        self.assertEqual(gateway.calls, [])
 
     def test_reconcile_per_item_remains_blocked_when_mcp_reports_unresolved(self) -> None:
         gateway = FakeGateway(

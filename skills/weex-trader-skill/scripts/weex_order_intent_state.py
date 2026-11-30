@@ -5,9 +5,9 @@ from __future__ import annotations
 
 import errno
 import hashlib
-import importlib
 import json
 import os
+import re
 import stat
 import threading
 import time
@@ -16,7 +16,6 @@ from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 from weex_agent_state import config_dir
@@ -45,16 +44,60 @@ _REVIEW_REQUIRED_OUTCOME_DIGEST = (
     "sha256:4bde4a17c691eb4462fbc26b6d4e2fa0af1d897055b356df4a287b2c822d7f2c"
 )
 _INTENT_CONTRACT_VERSIONS = {
-    "package": "0.3.4",
+    "package": "0.3.21",
     "tool_contract": "2",
     "prepare": "1",
     "intent": "2",
     "grant": "2",
     "boundary_contract_digest": (
-        "sha256:15a8e64916a3227b32c431afae9b6b9de55ca350cf2291c6722f33694b828e38"
+        "sha256:393fe37f8f4922e2be7961bae7b68811ebd693d55d9ba41e69f543cf41a4071f"
     ),
 }
 _PREVIOUS_INTENT_CONTRACT_VERSIONS = (
+    {
+        "package": "0.3.20", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
+        "boundary_contract_digest": "sha256:50ab356f9111213320c8f0dd140c2a494bc0611d88c39dff390bdec8d61e8c58",
+    },
+    {
+        "package": "0.3.19", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
+        "boundary_contract_digest": "sha256:3c84f0c2017dc6f6b2a42b235463489fe10ca07a808330ea1d6c25b832214c09",
+    },
+    {
+        "package": "0.3.17", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
+        "boundary_contract_digest": "sha256:f257b07c480e0306ae6038edd10f59cd9198d36dc691f0e8b70b4d525db24cc8",
+    },
+    {
+        "package": "0.3.15", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
+        "boundary_contract_digest": "sha256:4c84e71807ca11f2b2d899be57d4ace8b49bf6ae9f6634f17bd9b23c21b06c32",
+    },
+    {
+        "package": "0.3.14", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
+        "boundary_contract_digest": "sha256:6e09f652bf7d640b66b5c747133f1050abc2b632fc1dc901d4b2bb339b9d5f77",
+    },
+    {
+        "package": "0.3.13", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
+        "boundary_contract_digest": "sha256:fb84785970590dfd5d0f2bb5dc99dbf8f2de5f14a72afd94abd84d4a5b2ee347",
+    },
+    {
+        "package": "0.3.12", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
+        "boundary_contract_digest": "sha256:4c7c053d1a69eed703cdcc6d8557e697c9ab28ea40c06ac46088c5854a918ba7",
+    },
+    {
+        "package": "0.3.11", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
+        "boundary_contract_digest": "sha256:f2a767da4decb98f99766c55302ea2b6f35fe1c65efd170fc044d8006c9b0038",
+    },
+    {
+        "package": "0.3.8", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
+        "boundary_contract_digest": "sha256:1c17878863b52b5485486af96a6d15f47e10e93d1ffdfab7941598833412ca5d",
+    },
+    {
+        "package": "0.3.6", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
+        "boundary_contract_digest": "sha256:0a3c33d12f3c793fa80a042168a3f991e442b1f9f664a3efcb1a5e0da0ce9deb",
+    },
+    {
+        "package": "0.3.4", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
+        "boundary_contract_digest": "sha256:15a8e64916a3227b32c431afae9b6b9de55ca350cf2291c6722f33694b828e38",
+    },
     {
         "package": "0.3.1", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
         "boundary_contract_digest": "sha256:a6762cafe7b9338b658252e6048582c2be8fca0bc1b5c730223ff807868be9b9",
@@ -356,14 +399,19 @@ def _nonnegative_integer(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, int) and value >= 0
 
 
-def _strict_load_json(path: Path) -> dict[str, Any] | None:
-    if not path.exists():
+def _strict_load_json(path: Path, *, allow_legacy_mode: bool = False) -> dict[str, Any] | None:
+    if not path.exists() and not path.is_symlink():
         return None
-    _require_owner_only_file(
-        path,
-        code="intent_state_permissions",
-        message="Manual mutation intent state is not owner-only.",
-    )
+    try:
+        _require_owner_only_file(
+            path,
+            code="intent_state_permissions",
+            message="Manual mutation intent state is not owner-only.",
+        )
+    except IntentStateError:
+        if allow_legacy_mode and os.name != "nt":
+            return _read_and_protect_legacy_file(path)
+        raise
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -404,6 +452,43 @@ def _require_owner_only_file(
         or metadata.st_uid != os.getuid()
     ):
         raise IntentStateError(code, message)
+
+
+def _is_original_order_intent(raw: Mapping[str, Any]) -> bool:
+    version = raw.get("intent_version")
+    return (
+        (version is None or (type(version) is int and version == 1))
+        and raw.get("intent_type") in ("order", "tp_sl_order")
+        and raw.get("market") in ("spot", "futures")
+        and all(isinstance(raw.get(key), str) and raw[key] for key in ("intent_id", "profile_name", "risk_signature"))
+        and all(isinstance(raw.get(key), dict) for key in ("raw_order", "order_preview", "analysis_output"))
+        and all(_nonnegative_integer(raw.get(key)) for key in ("created_at", "expires_at", "ttl_seconds"))
+    )
+
+
+def _read_and_protect_legacy_file(path: Path) -> dict[str, Any]:
+    failure = IntentStateError("intent_state_permissions", "Manual mutation intent state is not owner-only.")
+    try:
+        parent = path.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid() or parent.st_mode & 0o022:
+            raise failure
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "r", encoding="utf-8") as handle:
+            opened = os.fstat(handle.fileno())
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or opened.st_uid != os.getuid()
+                or stat.S_IMODE(opened.st_mode) != 0o644
+                or opened.st_nlink != 1
+            ):
+                raise failure
+            raw = json.load(handle)
+            if not isinstance(raw, dict) or not _is_original_order_intent(raw):
+                raise failure
+            os.fchmod(handle.fileno(), 0o600)
+    except (OSError, ValueError) as exc:
+        raise failure from exc
+    return raw
 
 
 def _request_identity_from_template(template: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -1037,12 +1122,10 @@ def _migrate_legacy_locked(
 
 
 def _validate_audit_record(value: Any) -> dict[str, Any]:
-    if not isinstance(value, dict) or set(value) != {
-        "audit_version",
-        "archived_at",
-        "intent",
-        "record_digest",
-    }:
+    base_fields = {"audit_version", "archived_at", "intent", "record_digest"}
+    if not isinstance(value, dict) or (
+        set(value) != (base_fields | {"manual_archive"} if value.get("audit_version") in (2, 3) else base_fields)
+    ):
         raise IntentStateError(
             "intent_audit_corrupt",
             "Manual mutation terminal audit record is invalid.",
@@ -1053,6 +1136,25 @@ def _validate_audit_record(value: Any) -> dict[str, Any]:
         value.get("intent"), allow_previous_candidate=True,
     )
     reconciliation_status = intent["reconciliation"]["status"]
+    if value.get("audit_version") in (2, 3):
+        archive = value["manual_archive"]
+        if isinstance(archive, dict):
+            expected = (
+                manual_archive_preview(intent, archive.get("candidate"))
+                if value["audit_version"] == 2
+                else manual_evidence_archive_preview(intent, archive.get("evidence"))
+            )
+        else:
+            expected = None
+        if (
+            not _nonnegative_integer(value.get("archived_at"))
+            or stored_digest != _canonical_digest(body)
+            or value["archived_at"] != intent["reconciliation"]["observed_at"]
+            or expected is None
+            or archive != expected
+        ):
+            raise IntentStateError("intent_audit_corrupt", "Manual unresolved archive record is invalid.")
+        return value
     if (
         value.get("audit_version") != 1
         or not _nonnegative_integer(value.get("archived_at"))
@@ -1072,7 +1174,9 @@ def _validate_audit_record(value: Any) -> dict[str, Any]:
     return value
 
 
-def _load_terminal_audit_records_locked() -> list[dict[str, Any]]:
+def _load_terminal_audit_records_locked(
+    *, sync_matching: Callable[[dict[str, Any]], bool] | None = None,
+) -> list[dict[str, Any]]:
     path = audit_path()
     if not path.exists():
         return []
@@ -1081,28 +1185,43 @@ def _load_terminal_audit_records_locked() -> list[dict[str, Any]]:
         code="intent_audit_permissions",
         message="Manual mutation terminal audit journal is not owner-only.",
     )
+    records: list[dict[str, Any]] = []
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        if sync_matching is None:
+            handle = path.open(encoding="utf-8", newline="\n")
+        else:
+            flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            handle = os.fdopen(os.open(path, flags), "r", encoding="utf-8", newline="\n")
+        with handle:
+            if sync_matching is not None and os.name != "nt":
+                metadata = os.fstat(handle.fileno())
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077 or metadata.st_uid != os.getuid():
+                    raise IntentStateError("intent_audit_permissions", "Manual mutation terminal audit journal is not owner-only.")
+            for physical_line in handle:
+                line = physical_line.removesuffix("\n")
+                if not line:
+                    raise IntentStateError(
+                        "intent_audit_corrupt",
+                        "Manual mutation terminal audit journal contains an empty record.",
+                    )
+                try:
+                    value = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise IntentStateError(
+                        "intent_audit_corrupt",
+                        "Manual mutation terminal audit journal is corrupt.",
+                    ) from exc
+                records.append(deepcopy(_validate_audit_record(value)))
+            if sync_matching is not None and any(sync_matching(record) for record in records):
+                # A failed append and rollback can leave a complete line. Sync the
+                # same file we parsed before it can serve as slot-release proof.
+                os.fsync(handle.fileno())
+                _fsync_directory(path.parent)
     except (OSError, UnicodeError) as exc:
         raise IntentStateError(
             "intent_audit_unavailable",
             "Manual mutation terminal audit journal is unavailable.",
         ) from exc
-    records: list[dict[str, Any]] = []
-    for line in lines:
-        if not line:
-            raise IntentStateError(
-                "intent_audit_corrupt",
-                "Manual mutation terminal audit journal contains an empty record.",
-            )
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise IntentStateError(
-                "intent_audit_corrupt",
-                "Manual mutation terminal audit journal is corrupt.",
-            ) from exc
-        records.append(deepcopy(_validate_audit_record(value)))
     return records
 
 
@@ -1115,6 +1234,7 @@ def _append_terminal_audit_locked(
     intent: Mapping[str, Any],
     *,
     archived_at: int,
+    manual_archive: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     validated = deepcopy(
         _validate_manual_intent(dict(intent), allow_previous_candidate=True)
@@ -1129,7 +1249,11 @@ def _append_terminal_audit_locked(
         "archived_at": archived_at,
         "intent": validated,
     }
+    if manual_archive is not None:
+        body.update(audit_version=3 if "evidence" in manual_archive else 2, manual_archive=manual_archive)
     record = {**body, "record_digest": _canonical_digest(body)}
+    if manual_archive is not None:
+        _validate_audit_record(record)
     existing = _load_terminal_audit_records_locked()
     if any(item["record_digest"] == record["record_digest"] for item in existing):
         return record
@@ -1183,6 +1307,8 @@ def _append_terminal_audit_locked(
 def _latest_audit_intent_locked(intent_id: str) -> dict[str, Any] | None:
     result = None
     for record in _load_terminal_audit_records_locked():
+        if record["audit_version"] != 1:
+            continue
         candidate = record["intent"]
         if candidate.get("intent_id") == intent_id:
             result = candidate
@@ -1193,10 +1319,16 @@ def _effective_manual_intent_locked(
     *,
     now_ms: int,
 ) -> dict[str, Any] | None:
-    raw = _strict_load_json(intent_path())
+    raw = _strict_load_json(intent_path(), allow_legacy_mode=True)
     if raw is None:
         return None
     if raw.get("intent_version") != 2:
+        if _is_original_order_intent(raw):
+            # The original REST writer cleared this file only after submission.
+            # Keep its order evidence; absence of a marker cannot prove zero sends.
+            return _sparse_migration(
+                raw, migration="REVIEW_REQUIRED", migrated_at=now_ms, source_started=True,
+            )
         source_digest = _canonical_digest(raw)
         for record in reversed(_load_terminal_audit_records_locked()):
             legacy = record["intent"].get("legacy")
@@ -1208,6 +1340,8 @@ def _effective_manual_intent_locked(
         current = _migrate_legacy_locked(raw, now_ms=now_ms)
     else:
         current = deepcopy(_validate_manual_intent(raw, allow_previous_candidate=True))
+    if current.get("legacy") is not None and current["state"] == "REVIEW_REQUIRED":
+        return current
     overlay = _latest_audit_intent_locked(str(current["intent_id"]))
     if overlay is not None:
         return overlay
@@ -1263,10 +1397,166 @@ def load_manual_intent(
 
 def _audit_contains_intent_locked(intent: Mapping[str, Any]) -> bool:
     expected = _canonical_digest(dict(intent))
-    return any(
-        _canonical_digest(record["intent"]) == expected
-        for record in _load_terminal_audit_records_locked()
+
+    def matches(record: dict[str, Any]) -> bool:
+        return _canonical_digest(record["intent"]) == expected
+
+    return any(matches(record) for record in _load_terminal_audit_records_locked(sync_matching=matches))
+
+
+def manual_archive_preview(intent: Mapping[str, Any], candidate: Any) -> dict[str, Any] | None:
+    grant = intent.get("grant")
+    if (
+        intent.get("state") != "REVIEW_REQUIRED"
+        or intent.get("legacy") is not None
+        or intent.get("tool_name") != "trade_place_order"
+        or intent["reconciliation"]["status"] != "UNRESOLVED"
+        or not isinstance(candidate, dict)
+        or set(candidate) != {"order_id", "client_order_id", "symbol", "status"}
+        or not isinstance(candidate["order_id"], str)
+        or re.fullmatch(r"[1-9][0-9]*", candidate["order_id"]) is None
+        or not isinstance(candidate["status"], str)
+        or re.fullmatch(r"[A-Z_]{1,32}", candidate["status"]) is None
+        or candidate["client_order_id"] != intent["direct_arguments"].get("client_order_id")
+        or candidate["symbol"] != intent["direct_arguments"].get("symbol")
+        or not isinstance(grant, dict)
+        or grant.get("state") != "REVIEW_REQUIRED"
+        or not isinstance(grant.get("claim_id"), str)
+        or not grant["claim_id"]
+    ):
+        return None
+    digest = _canonical_digest({
+        "kind": "manual_unresolved_archive_v1",
+        "intent_id": intent["intent_id"],
+        "prepared_artifact_digest": intent["prepared_artifact_digest"],
+        "execution_binding_digest": intent["execution_binding_digest"],
+        "profile_binding": intent["profile_binding"],
+        "grant_id": grant["grant_id"],
+        "claim_id": grant["claim_id"],
+        "candidate": candidate,
+    })
+    return {"archive_digest": digest, "candidate": dict(candidate)}
+
+
+def manual_evidence_archive_preview(intent: Mapping[str, Any], evidence: Any) -> dict[str, Any] | None:
+    grant = intent.get("grant")
+    if (
+        intent.get("state") != "REVIEW_REQUIRED"
+        or intent.get("legacy") is not None
+        or intent.get("tool_name") == "trade_place_order"
+        or not isinstance(evidence, dict)
+        or set(evidence) != {"kind", "digest"}
+        or not _is_sha256(evidence["digest"])
+        or not isinstance(grant, dict)
+        or grant.get("state") != "REVIEW_REQUIRED"
+        or not isinstance(grant.get("claim_id"), str)
+        or not grant["claim_id"]
+    ):
+        return None
+    reconciliation = intent["reconciliation"]
+    template = reconciliation["template"]
+    strategy = template.get("strategy") if isinstance(template, dict) else None
+    kind = evidence["kind"]
+    if kind == "manual":
+        if reconciliation["status"] != "MANUAL_REVIEW_REQUIRED" or strategy != "manual_review":
+            return None
+    elif kind == "query":
+        if reconciliation["status"] != "UNRESOLVED" or strategy not in ("query_exact_identity", "query_state"):
+            return None
+    elif kind == "per_item":
+        if reconciliation["status"] != "UNRESOLVED" or strategy != "per_item":
+            return None
+    else:
+        return None
+    digest = _canonical_digest({
+        "kind": "manual_unresolved_mutation_archive_v1",
+        "intent_id": intent["intent_id"],
+        "tool_name": intent["tool_name"],
+        "prepared_artifact_digest": intent["prepared_artifact_digest"],
+        "execution_binding_digest": intent["execution_binding_digest"],
+        "profile_binding": intent["profile_binding"],
+        "grant_id": grant["grant_id"],
+        "claim_id": grant["claim_id"],
+        "evidence": evidence,
+    })
+    return {"archive_digest": digest, "evidence": dict(evidence)}
+
+
+def _manual_archive_for_intent_locked(intent: Mapping[str, Any]) -> dict[str, Any] | None:
+    if intent.get("state") != "REVIEW_REQUIRED" or intent["reconciliation"]["status"] not in (
+        "UNRESOLVED", "MANUAL_REVIEW_REQUIRED",
+    ):
+        return None
+
+    def matches(record: dict[str, Any]) -> bool:
+        return record["audit_version"] in (2, 3) and record["intent"]["intent_id"] == intent["intent_id"]
+
+    for record in reversed(_load_terminal_audit_records_locked(sync_matching=matches)):
+        if not matches(record):
+            continue
+        archive = record["manual_archive"]
+        expected = (
+            manual_archive_preview(intent, archive["candidate"])
+            if record["audit_version"] == 2
+            else manual_evidence_archive_preview(intent, archive["evidence"])
+        )
+        if expected == archive:
+            return deepcopy(archive)
+    return None
+
+
+def load_manual_archive(intent_id: str, *, now_ms: int) -> dict[str, Any] | None:
+    with _intent_lock():
+        current = _effective_manual_intent_locked(now_ms=now_ms)
+        if current is None or current["intent_id"] != intent_id:
+            return None
+        return _manual_archive_for_intent_locked(current)
+
+
+def record_manual_archive(
+    intent_id: str,
+    *,
+    candidate: dict[str, Any] | None = None,
+    evidence: dict[str, Any] | None = None,
+    archive_digest: str,
+    evidence_digest: str,
+    observed_at: int,
+) -> dict[str, Any]:
+    if (
+        (candidate is None) == (evidence is None)
+        or not _is_sha256(evidence_digest)
+        or not _nonnegative_integer(observed_at)
+    ):
+        raise IntentStateError("archive_binding_mismatch", "The archive evidence is invalid.")
+    with _intent_lock():
+        current = _effective_manual_intent_locked(now_ms=observed_at)
+        if current is None or current["intent_id"] != intent_id:
+            raise IntentStateError("intent_changed", "The manual mutation intent changed before archiving.")
+        archive = (
+            manual_archive_preview(current, candidate)
+            if evidence is None else manual_evidence_archive_preview(current, evidence)
+        )
+        if (
+            archive is None or archive["archive_digest"] != archive_digest
+            or observed_at < current["reconciliation"]["observed_at"]
+        ):
+            raise IntentStateError("archive_binding_mismatch", "The fresh candidate does not match the reviewed archive.")
+        existing = _manual_archive_for_intent_locked(current)
+        if existing is not None:
+            if existing == archive:
+                return existing
+            raise IntentStateError("archive_binding_mismatch", "The intent already has a different archive.")
+        archived = deepcopy(current)
+        archived["reconciliation"].update(observed_at=observed_at, evidence_digest=evidence_digest)
+        _append_terminal_audit_locked(archived, archived_at=observed_at, manual_archive=archive)
+        return archive
+
+
+def _manual_slot_is_replaceable_locked(current: dict[str, Any]) -> bool:
+    replaceable = current["state"] in _TERMINAL_STATES or (
+        current["state"] == "REVIEW_REQUIRED" and current["reconciliation"]["status"] in _RESOLVED_RECONCILIATION
     )
+    return (replaceable and _audit_contains_intent_locked(current)) or _manual_archive_for_intent_locked(current) is not None
 
 
 def _invalidate_unclaimed_locked(
@@ -1286,6 +1576,63 @@ def _invalidate_unclaimed_locked(
     except OSError:
         pass
     return migrated
+
+
+def discard_manual_preview(
+    *,
+    expected_intent_id: str,
+    expected_prepared_artifact_digest: str,
+    now_ms: int,
+) -> dict[str, Any]:
+    if (
+        not isinstance(expected_intent_id, str) or not expected_intent_id
+        or not _is_sha256(expected_prepared_artifact_digest)
+        or not _nonnegative_integer(now_ms)
+    ):
+        raise IntentStateError("invalid_arguments", "Manual preview discard requires the intent ID and risk signature.")
+    with _intent_lock():
+        raw = _strict_load_json(intent_path())
+        if raw is None or raw.get("intent_version") != 2:
+            raise IntentStateError("intent_missing", "An unclaimed manual preview with that binding was not found.")
+        current = _validate_manual_intent(raw, allow_previous_candidate=True)
+        if (
+            current["state"] != "UNCLAIMED"
+            or current.get("grant") is not None
+            or current.get("intent_id") != expected_intent_id
+            or current.get("prepared_artifact_digest") != expected_prepared_artifact_digest
+            or _latest_audit_intent_locked(expected_intent_id) is not None
+        ):
+            raise IntentStateError("intent_conflict", "Only the matching unclaimed manual preview can be discarded.")
+        return _invalidate_unclaimed_locked(current, now_ms=now_ms)
+
+
+def _archive_expired_slot_locked(
+    current: dict[str, Any] | None,
+    *,
+    now_ms: int,
+) -> dict[str, Any] | None:
+    if current is None or current["state"] not in {"UNCLAIMED", "CONFIRMED"} or current["expires_at"] > now_ms:
+        return current
+    if current["state"] == "UNCLAIMED":
+        return _invalidate_unclaimed_locked(current, now_ms=now_ms)
+    grant = current["grant"]
+    if grant["state"] != "ISSUED" or any(
+        grant.get(field) is not None for field in ("claim_id", "terminal_state", "outcome_digest")
+    ):
+        return current
+
+    # Claim takes this same lock and refuses a grant after it leaves CONFIRMED.
+    terminal = _terminalized_intent(
+        current,
+        terminal_state="NOT_SENT_TERMINAL",
+        outcome_digest=NOT_SENT_TERMINAL_OUTCOME_DIGEST,
+    )
+    _append_terminal_audit_locked(terminal, archived_at=now_ms)
+    try:
+        _atomic_write_json(intent_path(), terminal)
+    except OSError:
+        pass
+    return terminal
 
 
 def save_unclaimed_intent(
@@ -1308,7 +1655,9 @@ def save_unclaimed_intent(
         )
     try:
         with _intent_lock():
-            current = _effective_manual_intent_locked(now_ms=active_now)
+            current = _archive_expired_slot_locked(
+                _effective_manual_intent_locked(now_ms=active_now), now_ms=active_now,
+            )
             if any(
                 record["intent"].get("intent_id") == candidate["intent_id"]
                 for record in _load_terminal_audit_records_locked()
@@ -1317,26 +1666,11 @@ def save_unclaimed_intent(
                     "intent_conflict",
                     "Manual mutation intent ID was already archived.",
                 )
-            if (
-                current is not None
-                and current["state"] == "UNCLAIMED"
-                and current["expires_at"] <= active_now
-            ):
-                current = _invalidate_unclaimed_locked(
-                    current,
-                    now_ms=active_now,
+            if current is not None and not _manual_slot_is_replaceable_locked(current):
+                raise IntentStateError(
+                    "intent_conflict",
+                    "Another manual mutation intent still owns the global slot.",
                 )
-            if current is not None:
-                replaceable = current["state"] in _TERMINAL_STATES or (
-                    current["state"] == "REVIEW_REQUIRED"
-                    and current["reconciliation"]["status"]
-                    in _RESOLVED_RECONCILIATION
-                )
-                if not replaceable or not _audit_contains_intent_locked(current):
-                    raise IntentStateError(
-                        "intent_conflict",
-                        "Another manual mutation intent still owns the global slot.",
-                    )
             _atomic_write_json(intent_path(), candidate)
     except IntentStateError:
         raise
@@ -1352,23 +1686,12 @@ def ensure_manual_intent_slot_available(*, now_ms: int | None = None) -> None:
     if not _nonnegative_integer(active_now):
         raise IntentStateError("invalid_arguments", "now_ms is invalid.")
     with _intent_lock():
-        current = _effective_manual_intent_locked(now_ms=active_now)
-        if (
-            current is not None
-            and current["state"] == "UNCLAIMED"
-            and current["expires_at"] <= active_now
-        ):
-            current = _invalidate_unclaimed_locked(
-                current,
-                now_ms=active_now,
-            )
+        current = _archive_expired_slot_locked(
+            _effective_manual_intent_locked(now_ms=active_now), now_ms=active_now,
+        )
         if current is None:
             return
-        replaceable = current["state"] in _TERMINAL_STATES or (
-            current["state"] == "REVIEW_REQUIRED"
-            and current["reconciliation"]["status"] in _RESOLVED_RECONCILIATION
-        )
-        if not replaceable or not _audit_contains_intent_locked(current):
+        if not _manual_slot_is_replaceable_locked(current):
             raise IntentStateError(
                 "intent_conflict",
                 "Another manual mutation intent still owns the global slot.",
@@ -1538,25 +1861,11 @@ def reconciliation_template_for_intent(intent_id: str) -> dict[str, Any]:
 
 
 def _default_runtime_models() -> Any:
+    from weex_mcp_gateway import McpGatewayError, load_persisted_grant_models
+
     try:
-        authorization = importlib.import_module(
-            "weex_mcp.execution_authorization"
-        )
-        execution = importlib.import_module("weex_mcp.trade_execution")
-        return SimpleNamespace(
-            Precondition=execution.Precondition,
-            PreparedMutation=execution.PreparedMutation,
-            ExecutionGrant=authorization.ExecutionGrant,
-            IssuedGrant=authorization.IssuedGrant,
-            GrantClaim=authorization.GrantClaim,
-            GrantTerminalReceipt=authorization.GrantTerminalReceipt,
-            GrantRecovery=authorization.GrantRecovery,
-            NOT_SENT_TERMINAL_OUTCOME_DIGEST=(
-                authorization.NOT_SENT_TERMINAL_OUTCOME_DIGEST
-            ),
-            verify_prepared_mutation=execution.verify_prepared_mutation,
-        )
-    except (AttributeError, ImportError, ModuleNotFoundError) as exc:
+        return load_persisted_grant_models(expected_version=_INTENT_CONTRACT_VERSIONS["package"])
+    except McpGatewayError as exc:
         raise IntentStateError(
             "mcp_runtime_unavailable",
             "The fixed WEEX MCP grant runtime is unavailable.",

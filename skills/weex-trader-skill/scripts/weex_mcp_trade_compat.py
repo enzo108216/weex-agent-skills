@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from weex_mcp_read_compat import (
     _request_description_contract_error,
     _unwrap_gateway_result,
     _unwrap_request_description,
+    effective_futures_path,
     resolve_local_mcp_read_settings,
 )
 from weex_order_intent_state import (
@@ -37,8 +39,12 @@ from weex_order_intent_state import (
     claimed_execution_grant_for_recovery,
     confirm_and_issue_intent,
     execution_grant_for_dispatch,
+    load_manual_archive,
     load_manual_intent,
+    manual_archive_preview,
+    manual_evidence_archive_preview,
     manual_intent_dispatch_lock,
+    record_manual_archive,
     save_unclaimed_intent,
 )
 
@@ -131,6 +137,7 @@ def resolve_local_mcp_trade_settings(
     explicit_spot_base_url: str | None = None,
     explicit_futures_base_url: str | None = None,
     explicit_timeout: float | None = None,
+    trading_mode: str = "live",
     environ: Mapping[str, str] | None = None,
 ) -> LocalMcpTradeSettings:
     resolved = resolve_local_mcp_read_settings(
@@ -139,6 +146,7 @@ def resolve_local_mcp_trade_settings(
         explicit_futures_base_url=explicit_futures_base_url,
         explicit_timeout=explicit_timeout,
         active_product=active_product,
+        trading_mode=trading_mode,
         environ=environ,
     )
     if resolved.profile_id is None:
@@ -178,6 +186,96 @@ def _default_client_id() -> str:
     return f"codex-{int(time.time() * 1000)}-{secrets.token_hex(3)}"
 
 
+def _order_preview_summary(tool_name: str, arguments: Mapping[str, Any]) -> dict[str, str] | None:
+    if tool_name != "trade_place_order":
+        return None
+    return _order_preview_terms(arguments, market=arguments.get("market")) or None
+
+
+def _batch_order_preview_summary(tool_name: str, arguments: Mapping[str, Any]) -> list[dict[str, str]] | None:
+    if tool_name != "trade_place_batch_orders":
+        return None
+    orders = arguments.get("orders")
+    if not isinstance(orders, list) or not orders or any(not isinstance(order, dict) for order in orders):
+        return None
+    market = arguments.get("market")
+    fields = ("symbol", "side", "order_type", "quantity", "price", "position_side", "client_order_id")
+    return [
+        {
+            **{field: order[field] for field in fields if field in order},
+            **_order_preview_terms(order, market=market),
+        }
+        for order in orders
+    ]
+
+
+def _order_preview_terms(arguments: Mapping[str, Any], *, market: Any) -> dict[str, str]:
+    summary: dict[str, str] = {}
+    time_in_force = arguments.get("time_in_force")
+    if time_in_force in ("GTC", "IOC", "FOK", "POST_ONLY"):
+        summary["time_in_force"] = time_in_force
+    if market == "futures":
+        for kind in ("tp", "sl"):
+            price_field = f"{kind}_trigger_price"
+            price = arguments.get(price_field)
+            if not isinstance(price, str) or not price:
+                continue
+            summary[price_field] = price
+            source_field = f"{kind}_working_type"
+            source = arguments.get(source_field, "CONTRACT_PRICE")
+            if source in ("CONTRACT_PRICE", "MARK_PRICE"):
+                summary[source_field] = source
+    return summary
+
+
+def _tp_sl_preview_summary(tool_name: str, arguments: Mapping[str, Any]) -> dict[str, Any] | None:
+    if tool_name not in {"trade_place_tp_sl", "trade_modify_tp_sl"}:
+        return None
+    trigger_price = arguments.get("trigger_price")
+    trigger_price_type = arguments.get("trigger_price_type", "CONTRACT_PRICE")
+    execute_price = arguments.get("execute_price", "0")
+    if (
+        not isinstance(trigger_price, str) or not trigger_price
+        or trigger_price_type not in ("CONTRACT_PRICE", "MARK_PRICE")
+        or not isinstance(execute_price, str)
+    ):
+        return None
+    try:
+        price = Decimal(execute_price)
+    except InvalidOperation:
+        return None
+    if not price.is_finite() or price < 0:
+        return None
+    summary = {
+        "trigger_price": trigger_price,
+        "trigger_price_type": trigger_price_type,
+        "execute_price": "0" if price == 0 else execute_price,
+        "execution_mode": "MARKET" if price == 0 else "LIMIT",
+    }
+    if tool_name == "trade_modify_tp_sl":
+        order_id = arguments.get("order_id")
+        return {**summary, "order_id": order_id} if isinstance(order_id, str) and order_id else None
+
+    symbol = arguments.get("symbol")
+    plan_type = arguments.get("plan_type")
+    position_side = arguments.get("position_side")
+    quantity_mode = arguments.get("quantity_mode")
+    if (
+        not isinstance(symbol, str) or not symbol
+        or plan_type not in ("TAKE_PROFIT", "STOP_LOSS")
+        or position_side not in ("LONG", "SHORT")
+        or quantity_mode not in ("exact", "full_position")
+    ):
+        return None
+    summary.update(symbol=symbol, plan_type=plan_type, position_side=position_side, quantity_mode=quantity_mode)
+    if quantity_mode == "exact":
+        quantity = arguments.get("quantity")
+        if not isinstance(quantity, str) or not quantity:
+            return None
+        summary["quantity"] = quantity
+    return summary
+
+
 class McpTradeFacade:
     """Prepare and confirm one mapping-bound manual Trade operation."""
 
@@ -195,6 +293,8 @@ class McpTradeFacade:
         intent_id_factory: Callable[[], str] | None = None,
         intent_store_factory: Callable[[], Any] = FileManualIntentStore,
         intent_saver: Callable[..., None] = save_unclaimed_intent,
+        expected_account_binding: str | None = None,
+        monitor_deadline_ms: int | None = None,
         clock: Callable[[], int] | None = None,
     ) -> None:
         self.settings = settings
@@ -207,6 +307,8 @@ class McpTradeFacade:
         )
         self._intent_store = intent_store_factory()
         self._intent_saver = intent_saver
+        self._expected_account_binding = expected_account_binding
+        self._monitor_deadline_ms = monitor_deadline_ms
         self._clock = clock or (lambda: int(time.time() * 1000))
         try:
             mapping = mapping_loader()
@@ -239,6 +341,7 @@ class McpTradeFacade:
         endpoint: Any,
         query: Mapping[str, Any],
         body: Mapping[str, Any],
+        expected_position: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         operation = self._operation(product=product, endpoint=endpoint)
         arguments = _map_trade_arguments(
@@ -247,6 +350,10 @@ class McpTradeFacade:
             body=dict(body),
             client_id_factory=self._client_id_factory,
         )
+        if product == "contract" and effective_futures_path(
+            operation["legacy_key"], operation["path"], self.settings.futures_base_url,
+        ) != operation["path"]:
+            self._describe_operation(operation, arguments)
         direct_tool = str(operation["direct_tool"])
         intent_id = self._intent_id_factory()
         if not isinstance(intent_id, str) or not intent_id:
@@ -256,7 +363,22 @@ class McpTradeFacade:
             )
         try:
             gateway = self._get_gateway()
-            prepared = gateway.prepare_mutation(direct_tool, arguments)
+            prepare_options: dict[str, Any] = (
+                {"expected_account_binding": self._expected_account_binding}
+                if self._expected_account_binding is not None else {}
+            )
+            if self._monitor_deadline_ms is not None:
+                prepare_options["monitor_deadline_ms"] = self._monitor_deadline_ms
+            prepared = gateway.prepare_mutation(direct_tool, arguments, **prepare_options)
+            if expected_position is not None and (
+                direct_tool != "trade_close_positions"
+                or arguments.get("scope") != "position"
+                or not _prepared_position_matches(prepared, expected_position)
+            ):
+                return _intent_error(IntentStateError(
+                    "position_snapshot_mismatch",
+                    "The prepared position does not match the requested identity, side, and quantity. Review the position before preparing a new close.",
+                ))
             binding_probe = gateway.build_execution_grant(
                 prepared,
                 grant_id="probe_" + hashlib.sha256(
@@ -315,16 +437,26 @@ class McpTradeFacade:
             "spot_base_url": self.settings.spot_base_url,
             "futures_base_url": self.settings.futures_base_url,
         }
+        summary = {
+            "tool_name": direct_tool,
+            "action": prepared.get("action"),
+            "market": prepared.get("market"),
+            "trading_mode": prepared.get("trading_mode"),
+        }
+        order = _order_preview_summary(direct_tool, prepared["canonical_arguments"])
+        if order is not None:
+            summary["order"] = order
+        orders = _batch_order_preview_summary(direct_tool, prepared["canonical_arguments"])
+        if orders is not None:
+            summary["orders"] = orders
+        tp_sl = _tp_sl_preview_summary(direct_tool, prepared["canonical_arguments"])
+        if tp_sl is not None:
+            summary["tp_sl"] = tp_sl
         return {
             "ok": True,
             "status": None,
             "preview": record,
-            "summary": {
-                "tool_name": direct_tool,
-                "action": prepared.get("action"),
-                "market": prepared.get("market"),
-                "trading_mode": prepared.get("trading_mode"),
-            },
+            "summary": summary,
             "risk": deepcopy(prepared["risk_facts"]),
             "expires_at": prepared["expires_at"],
             "intent_id": intent_id,
@@ -346,6 +478,11 @@ class McpTradeFacade:
             body=dict(body),
             client_id_factory=self._client_id_factory,
         )
+        return self._describe_operation(operation, arguments)
+
+    def _describe_operation(
+        self, operation: Mapping[str, Any], arguments: Mapping[str, Any],
+    ) -> dict[str, Any]:
         try:
             wrapped = self._request_describer(
                 name=str(operation["direct_tool"]),
@@ -409,6 +546,12 @@ class McpTradeFacade:
         )
 
     def reconcile_intent(self, intent_id: str) -> dict[str, Any]:
+        return self._reconcile_intent(intent_id)
+
+    def archive_unresolved_intent(self, intent_id: str, *, archive_digest: str) -> dict[str, Any]:
+        return self._reconcile_intent(intent_id, archive_digest=archive_digest)
+
+    def _reconcile_intent(self, intent_id: str, *, archive_digest: str | None = None) -> dict[str, Any]:
         active_now = self._clock()
         try:
             current = load_manual_intent(now_ms=active_now)
@@ -439,12 +582,14 @@ class McpTradeFacade:
                     locked_intent = _safe_load_intent(current, active_now)
                     if locked_intent.get("intent_id") != intent_id:
                         raise IntentStateError("intent_missing", "The stored intent is unavailable.")
-                    return self._reconcile_current_intent(operation, locked_intent, active_now=active_now)
+                    return self._reconcile_current_intent(
+                        operation, locked_intent, active_now=active_now, archive_digest=archive_digest,
+                    )
             except IntentStateError as exc:
                 return _project_persisted_intent_state(
                     operation, _safe_load_intent(current, active_now), code=exc.code, message=str(exc),
                 )
-        return self._reconcile_current_intent(operation, current, active_now=active_now)
+        return self._reconcile_current_intent(operation, current, active_now=active_now, archive_digest=archive_digest)
 
     def _reconcile_current_intent(
         self,
@@ -452,8 +597,29 @@ class McpTradeFacade:
         current: dict[str, Any],
         *,
         active_now: int,
+        archive_digest: str | None = None,
     ) -> dict[str, Any]:
         intent_id = current["intent_id"]
+        single_order = current["tool_name"] == "trade_place_order"
+        current_status = current["reconciliation"]["status"]
+        archive_eligible = (
+            current["state"] == "REVIEW_REQUIRED"
+            and (current_status == "UNRESOLVED" or (not single_order and current_status == "MANUAL_REVIEW_REQUIRED"))
+        )
+        if archive_eligible:
+            archive = load_manual_archive(intent_id, now_ms=active_now)
+            if archive is not None and archive_digest in (None, archive["archive_digest"]):
+                return _project_manual_archive(operation, current)
+            if archive is not None:
+                archive_eligible = False
+        if archive_digest is not None and not archive_eligible:
+            return _project_persisted_intent_state(
+                operation, current, code="archive_unavailable",
+                message=(
+                    "Only a reviewed, unresolved single order can be archived with its matching digest."
+                    if single_order else "Only a reviewed, unresolved mutation can be archived with its matching digest."
+                ),
+            )
         if current["state"] == "CLAIMED":
             try:
                 gateway = self._get_gateway()
@@ -525,6 +691,20 @@ class McpTradeFacade:
             result = self._get_gateway().reconcile_mutation(
                 prepared, now_ms=active_now, **reconciliation_options
             )
+            if archive_digest is not None:
+                archive = _archive_preview_for_result(current, result)
+                if archive is None or archive["archive_digest"] != archive_digest:
+                    raise IntentStateError(
+                        "archive_binding_mismatch",
+                        "A fresh candidate no longer matches the archive preview."
+                        if single_order else "Fresh MCP evidence no longer matches the archive preview.",
+                    )
+                record_manual_archive(
+                    intent_id, candidate=archive.get("candidate"), evidence=archive.get("evidence"),
+                    archive_digest=archive_digest,
+                    evidence_digest=result["evidence_digest"], observed_at=result["observed_at"],
+                )
+                return _project_manual_archive(operation, current)
             updated = self._intent_store.record_reconciliation_result(
                 intent_id,
                 status=result["status"],
@@ -552,7 +732,18 @@ class McpTradeFacade:
                 "WEEX MCP requires manual review for this outcome.",
             ),
         }[result["status"]]
-        return _project_persisted_intent_state(operation, updated, code=code, message=message)
+        projected = _project_persisted_intent_state(operation, updated, code=code, message=message)
+        archive = _archive_preview_for_result(updated, result)
+        if archive is not None:
+            projected["archive_preview"] = {
+                **archive, "intent_id": intent_id, "profile": self.settings.profile_name,
+                "notice": (
+                    "Archiving only frees the local slot. The exchange outcome remains unresolved. Do not resend the original order."
+                    if single_order
+                    else "Archiving only frees the local slot. The exchange outcome remains unresolved. Do not resend the original action."
+                ),
+            }
+        return projected
 
     def _dispatch_current_intent(
         self,
@@ -751,13 +942,13 @@ def _candidate_contract_versions(mapping: Mapping[str, Any]) -> dict[str, str]:
         ),
     }
     if result != {
-        "package": "0.3.4",
+        "package": "0.3.21",
         "tool_contract": "2",
         "prepare": "1",
         "intent": "2",
         "grant": "2",
         "boundary_contract_digest": (
-            "sha256:15a8e64916a3227b32c431afae9b6b9de55ca350cf2291c6722f33694b828e38"
+            "sha256:393fe37f8f4922e2be7961bae7b68811ebd693d55d9ba41e69f543cf41a4071f"
         ),
     }:
         raise McpTradeCompatibilityError(
@@ -859,6 +1050,22 @@ def _build_trade_operations(
     return operations
 
 
+_TRADE_DECIMAL_FIELDS = (
+    "price", "quantity", "trigger_price", "execute_price", "tp_trigger_price",
+    "sl_trigger_price", "preset_take_profit_price", "preset_stop_loss_price",
+    "amount", "leverage", "cross_leverage", "isolated_long_leverage", "isolated_short_leverage",
+)
+
+
+def _normalize_trade_decimals(arguments: dict[str, Any]) -> None:
+    for field in _TRADE_DECIMAL_FIELDS:
+        value = arguments.get(field)
+        if isinstance(value, str) and re.fullmatch(r"(?:0|[1-9][0-9]*)\.[0-9]*0", value):
+            canonical = value.rstrip("0").rstrip(".")
+            if canonical != "0" or field == "execute_price":
+                arguments[field] = canonical
+
+
 def _map_trade_arguments(
     operation: dict[str, Any],
     *,
@@ -889,6 +1096,7 @@ def _map_trade_arguments(
         )
     arguments = dict(operation["target"]["fixed_arguments"])
     decisions = operation["field_decisions"]
+    direct_tool = operation["direct_tool"]
     for source, value in supplied.items():
         decision = decisions.get(source)
         if not isinstance(decision, dict):
@@ -920,9 +1128,19 @@ def _map_trade_arguments(
             continue
         if not isinstance(target, str) or "[]" in target:
             continue
-        arguments[target] = _transform_value(value, transform)
+        if (
+            direct_tool == "trade_cancel_batch_orders"
+            and target in ("order_ids", "client_order_ids")
+            and isinstance(value, list) and not value
+        ):
+            continue
+        arguments[target] = _transform_value(value, transform, target)
 
-    direct_tool = operation["direct_tool"]
+    if direct_tool == "trade_place_batch_orders":
+        for order in arguments.get("orders", ()):
+            _normalize_trade_decimals(order)
+    else:
+        _normalize_trade_decimals(arguments)
     if direct_tool == "trade_place_order" and not arguments.get("client_order_id"):
         arguments["client_order_id"] = _new_client_id(client_id_factory)
     if (
@@ -945,7 +1163,9 @@ def _map_trade_arguments(
     if direct_tool == "trade_place_tp_sl":
         arguments.pop("operation", None)
         quantity = arguments.get("quantity")
-        if quantity in (None, "", "0"):
+        if quantity in (None, "", "0") or (
+            isinstance(quantity, str) and re.fullmatch(r"0\.0+", quantity)
+        ):
             arguments.pop("quantity", None)
             arguments["quantity_mode"] = "full_position"
         else:
@@ -1001,7 +1221,7 @@ def _map_batch_orders(
         item: dict[str, Any] = {}
         for source, target in field_mapping.items():
             if source in raw and raw[source] not in (None, ""):
-                item[target] = _encode_scalar(raw[source])
+                item[target] = _encode_scalar(raw[source], decimal_field=target in _TRADE_DECIMAL_FIELDS)
         if market == "spot":
             if envelope_symbol in (None, ""):
                 raise McpTradeCompatibilityError(
@@ -1044,7 +1264,7 @@ def _batch_field_mapping(
     return mapping
 
 
-def _transform_value(value: Any, transform: Any) -> Any:
+def _transform_value(value: Any, transform: Any, target: str) -> Any:
     if transform == "position_margin_adjustment_v1":
         normalized = str(value).strip().lower()
         aliases = {"1": "increase", "increase": "increase", "2": "decrease", "decrease": "decrease"}
@@ -1083,10 +1303,10 @@ def _transform_value(value: Any, transform: Any) -> Any:
                 "Identifier lists must be non-empty arrays.",
             )
         return [_canonical_string(item) for item in value]
-    return _encode_scalar(value)
+    return _encode_scalar(value, decimal_field=target in _TRADE_DECIMAL_FIELDS)
 
 
-def _encode_scalar(value: Any) -> Any:
+def _encode_scalar(value: Any, *, decimal_field: bool = False) -> Any:
     if isinstance(value, bool):
         return value
     if isinstance(value, int):
@@ -1097,7 +1317,8 @@ def _encode_scalar(value: Any) -> Any:
                 "invalid_arguments",
                 "Non-finite Trade values are not supported.",
             )
-        return json.dumps(value, allow_nan=False, separators=(",", ":"))
+        encoded = json.dumps(value, allow_nan=False, separators=(",", ":"))
+        return format(Decimal(encoded), "f") if decimal_field else encoded
     if isinstance(value, list):
         return [_encode_scalar(item) for item in value]
     return value
@@ -1339,6 +1560,23 @@ def _gateway_error(exc: McpGatewayError) -> dict[str, Any]:
     }
 
 
+def _prepared_position_matches(prepared: Any, expected: Mapping[str, str]) -> bool:
+    precondition = prepared.get("precondition") if isinstance(prepared, dict) else None
+    facts = precondition.get("facts") if isinstance(precondition, dict) else None
+    snapshot = facts.get("position_snapshot") if isinstance(facts, dict) else None
+    if not isinstance(snapshot, dict) or any(
+        not expected.get(key) or snapshot.get(key) != expected[key]
+        for key in ("position_id", "symbol", "position_side")
+    ):
+        return False
+    try:
+        expected_size = Decimal(expected["size"])
+        observed_size = Decimal(snapshot["size"])
+    except (KeyError, TypeError, InvalidOperation):
+        return False
+    return expected_size.is_finite() and observed_size.is_finite() and expected_size > 0 and observed_size == expected_size
+
+
 def _intent_error(exc: IntentStateError) -> dict[str, Any]:
     return {
         "ok": False,
@@ -1548,6 +1786,28 @@ def _project_persisted_intent_state(
         "review_required": review_required,
         "trade_status": trade_status,
     }
+
+
+def _archive_preview_for_result(intent: dict[str, Any], result: dict[str, Any]) -> dict[str, Any] | None:
+    if result["status"] != intent["reconciliation"]["status"]:
+        return None
+    if intent["tool_name"] == "trade_place_order":
+        return manual_archive_preview(intent, result.get("archive_candidate"))
+    return manual_evidence_archive_preview(intent, result.get("archive_evidence"))
+
+
+def _project_manual_archive(operation: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    projected = _project_persisted_intent_state(
+        operation, current, code="reconciliation_unresolved",
+        message=(
+            "The exchange outcome remains unresolved. The original order must not be resent."
+            if current["tool_name"] == "trade_place_order"
+            else "The exchange outcome remains unresolved. The original action must not be resent."
+        ),
+    )
+    projected.update(ok=True, archive_status="ARCHIVED_UNRESOLVED", slot_released=True)
+    projected["notice"] = projected.pop("error")["message"]
+    return projected
 
 
 def _confirm_uncertain(

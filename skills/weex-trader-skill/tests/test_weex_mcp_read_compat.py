@@ -163,6 +163,35 @@ class McpReadCompatTests(unittest.TestCase):
             "finite_json_number_to_canonical_string_v1",
         )
 
+    def test_legacy_spot_csv_symbols_are_mapped_to_the_same_array_as_json(self) -> None:
+        for key in (
+            "spot.config.get_product_info",
+            "spot.market.get_all_ticker_info",
+            "spot.market.get_book_ticker",
+            "spot.market.get_ticker_info",
+        ):
+            with self.subTest(key=key):
+                entry = mapping_entry(self.mapping, key)
+                gateway = FakeGateway()
+                facade = self.facade(gateway, profile_id=None)
+                for symbols in (" BTCUSDT , ETHUSDT ", ["BTCUSDT", "ETHUSDT"], ' ["BTCUSDT", "ETHUSDT"] '):
+                    facade.execute(
+                        product="spot", endpoint=endpoint_from_mapping(entry),
+                        query={"symbols": symbols}, body={},
+                    )
+                self.assertEqual(gateway.calls[0], gateway.calls[1])
+                self.assertEqual(gateway.calls[0], gateway.calls[2])
+                self.assertEqual(gateway.calls[0][1]["symbols"], ["BTCUSDT", "ETHUSDT"])
+                for invalid in ("[", "[]", '[7]', '["", "ETHUSDT"]'):
+                    with self.subTest(invalid=invalid):
+                        with self.assertRaises(self.compat.McpReadCompatibilityError) as raised:
+                            facade.execute(
+                                product="spot", endpoint=endpoint_from_mapping(entry),
+                                query={"symbols": invalid}, body={},
+                            )
+                        self.assertEqual(raised.exception.code, "invalid_arguments")
+                self.assertEqual(len(gateway.calls), 3)
+
     def test_all_51_read_operations_match_catalog_and_frozen_golden(self) -> None:
         import weex_contract_api as contract
         import weex_spot_api as spot
@@ -204,7 +233,7 @@ class McpReadCompatTests(unittest.TestCase):
         ).hexdigest()
         self.assertEqual(
             digest,
-            "bfbbfb1d2299d8461f5b8ade9c280284328f66b0dc5be508a209642e578cfb3f",
+            "ded98daca7d0000ec0397cd04c1cdb897339b727de1aad2a54d4c739eadfa99b",
         )
         self.assertEqual(
             self.mapping["compatibility_gates"]["t5_read"],
@@ -459,6 +488,63 @@ class McpReadCompatTests(unittest.TestCase):
         self.assertFalse(response["ok"])
         self.assertEqual(response["error"]["code"], "compat_response_invalid")
 
+    def test_mapping_requires_recognized_read_auth_before_selecting_gateway(self) -> None:
+        for auth in (None, "TRADE", []):
+            with self.subTest(auth=auth):
+                mapping = copy.deepcopy(self.mapping)
+                entry = mapping_entry(mapping, "market.get_symbol_price")
+                if auth is None:
+                    entry.pop("auth")
+                else:
+                    entry["auth"] = auth
+                with self.assertRaises(self.compat.McpReadCompatibilityError) as info:
+                    self.compat.McpReadFacade(
+                        settings=self.settings(),
+                        gateway_factory=lambda **kwargs: self.fail("invalid map used a gateway"),
+                        mapping_loader=lambda: mapping,
+                    )
+                self.assertEqual(info.exception.code, "mapping_invalid")
+
+    def test_public_market_reads_keep_routes_without_binding_saved_profile(self) -> None:
+        for product, key in (
+            ("spot", "spot.market.get_ticker_info"),
+            ("contract", "market.get_symbol_price"),
+        ):
+            with self.subTest(product=product):
+                gateways = []
+                profile = SimpleNamespace(
+                    profile_id="saved-profile",
+                    spot_base_url="https://profile-spot.weex.tech",
+                    contract_base_url="https://profile-contract.weex.tech",
+                )
+                settings = self.compat.resolve_local_mcp_read_settings(profile=profile, environ={})
+
+                def gateway_factory(**kwargs):
+                    gateway = FakeGateway(**kwargs)
+                    gateways.append(gateway)
+                    if kwargs["profile_id"] is not None:
+                        raise self.compat.McpGatewayError("binding_key_required", "Vault locked.")
+                    gateway.payload = {"ok": True, "data": {
+                        "symbol": "BTCUSDT", "price": "11", "time": 1700000000001,
+                    }}
+                    return gateway
+
+                facade = self.compat.McpReadFacade(settings=settings, gateway_factory=gateway_factory)
+                public_endpoint = endpoint_from_mapping(mapping_entry(self.mapping, key))
+                private_endpoint = endpoint_from_mapping(mapping_entry(
+                    self.mapping, "account.get_account_balance"
+                ))
+                public = facade.execute(product=product, endpoint=public_endpoint,
+                                        query={"symbol": "BTCUSDT"}, body={})
+                private = facade.execute(product="contract", endpoint=private_endpoint, query={}, body={})
+                self.assertTrue(public["ok"], public)
+                self.assertEqual(private["error"]["code"], "binding_key_required")
+                self.assertEqual([g.init_kwargs["profile_id"] for g in gateways], [None, "saved-profile"])
+                self.assertEqual(gateways[0].init_kwargs["effective_spot_base_url"], profile.spot_base_url)
+                self.assertEqual(gateways[0].init_kwargs["effective_futures_base_url"], profile.contract_base_url)
+                self.assertEqual(len(gateways[0].calls), 1)
+                self.assertEqual(gateways[1].calls, [])
+
     def test_multi_symbol_is_identity_and_does_not_fan_out(self) -> None:
         entry = mapping_entry(self.mapping, "spot.market.get_book_ticker")
         gateway = FakeGateway(
@@ -681,6 +767,18 @@ class AccountTypedProjectionTests(unittest.TestCase):
                 self.assertIsNone(self.project(endpoint, {"orders": [order], "status": "single"}))
         self.assertIsNone(self.project("account.get_account_balance", {"raw": []}))
         self.assertIsNone(self.project("transaction.get_current_order_status", {"orders": [], "status": "single"}))
+
+    def test_futures_commission_keeps_documented_api_rate_fields(self) -> None:
+        rates = {
+            "symbol": "BTCUSDT",
+            "makerCommissionRate": "0.001",
+            "takerCommissionRate": "0.002",
+            "apiMakerCommissionRate": "0.003",
+            "apiTakerCommissionRate": "0",
+        }
+        self.assertEqual(self.project("account.get_commission_rate", {
+            "commission_rate": {**rates, "apiMakerFeeRate": "0.9", "unknown": "omit"},
+        }), rates)
 
     def test_paged_account_variants_keep_only_their_confirmed_envelope(self) -> None:
         orders = [{"algoId": "1", "algoStatus": "FINISHED"}]

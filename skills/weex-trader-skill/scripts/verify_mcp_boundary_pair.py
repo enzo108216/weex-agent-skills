@@ -205,6 +205,7 @@ def validate_artifact_pin_candidate(
         "source_commit",
         "publication_status",
         "distribution_sha256",
+        "installed_files_sha256",
         "versions",
         "boundary_contract_digest",
         "direct_tools_digest",
@@ -215,7 +216,7 @@ def validate_artifact_pin_candidate(
         "compatibility_profiles",
     }
     if set(candidate) - expected_keys or (
-        expected_keys - {"distribution_sha256"}
+        expected_keys - {"distribution_sha256", "installed_files_sha256"}
     ) - set(candidate):
         raise ValueError("Trader artifact pin candidate fields mismatch")
     versions = expected_runtime_versions(contract)
@@ -252,8 +253,22 @@ def validate_artifact_pin_candidate(
         )
     ):
         raise ValueError("Trader artifact pin distribution hashes are invalid")
+    installed = candidate.get("installed_files_sha256")
+    if contract.get("experimental_status") == "LOCAL_VALIDATION_ONLY" or installed is not None:
+        if (
+            not isinstance(installed, dict)
+            or not {
+                "weex_mcp/__init__.py",
+                f"weex_mcp-{package_version}.dist-info/METADATA",
+            } <= installed.keys()
+            or any(
+                not isinstance(value, str) or HEX_64_PATTERN.fullmatch(value) is None
+                for value in installed.values()
+            )
+        ):
+            raise ValueError("Trader artifact pin installed file hashes are invalid")
     profiles = candidate.get("compatibility_profiles")
-    if not isinstance(profiles, list) or len(profiles) != 2:
+    if not isinstance(profiles, list) or len(profiles) not in (2, 3):
         raise ValueError("Trader artifact pin compatibility profiles are invalid")
     expected_profile_fields = {
         "runtime_profile",
@@ -264,12 +279,12 @@ def validate_artifact_pin_candidate(
         "manifest_digest",
         "boundary_static_manifest_digest",
     }
-    seen_trade_modes: set[bool] = set()
+    seen_compositions: set[tuple[str, bool]] = set()
     for profile in profiles:
         if (
             not isinstance(profile, dict)
             or set(profile) != expected_profile_fields
-            or profile.get("runtime_profile") != "local_user"
+            or profile.get("runtime_profile") not in ("local_user", "default")
             or not isinstance(profile.get("trade_enabled"), bool)
             or isinstance(profile.get("tool_count"), bool)
             or not isinstance(profile.get("tool_count"), int)
@@ -286,8 +301,14 @@ def validate_artifact_pin_candidate(
             )
         ):
             raise ValueError("Trader artifact pin compatibility profiles are invalid")
-        seen_trade_modes.add(profile["trade_enabled"])
-    if seen_trade_modes != {False, True}:
+        composition = (profile["runtime_profile"], profile["trade_enabled"])
+        if composition in seen_compositions or (
+            composition[0] == "default" and (composition[1] or profile["tool_count"] != 13)
+        ):
+            raise ValueError("Trader artifact pin compatibility profiles are invalid")
+        seen_compositions.add(composition)
+    local = {("local_user", False), ("local_user", True)}
+    if seen_compositions not in (local, local | {("default", False)}):
         raise ValueError("Trader artifact pin compatibility profile matrix is incomplete")
     return candidate
 

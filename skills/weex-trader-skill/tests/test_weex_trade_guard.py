@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import os
@@ -22,6 +23,7 @@ if str(ANALYSIS_SCRIPTS) not in sys.path:
 import weex_order_intent_state as intent_state  # noqa: E402
 import weex_analysis_cli as analysis_skill  # noqa: E402
 import weex_trade_guard as trade_guard  # noqa: E402
+from weex_profile_store import ProfileMetadata, save_profile_metadata  # noqa: E402
 
 
 EXPECTED_STANDARD_DISCLAIMER = (
@@ -138,13 +140,13 @@ def v2_manual_intent(
             "credential_fingerprint": "credential-fingerprint",
         },
         contract_versions={
-            "package": "0.3.4",
+            "package": "0.3.21",
             "tool_contract": "2",
             "prepare": "1",
             "intent": "2",
             "grant": "2",
             "boundary_contract_digest": (
-                "sha256:15a8e64916a3227b32c431afae9b6b9de55ca350cf2291c6722f33694b828e38"
+                "sha256:393fe37f8f4922e2be7961bae7b68811ebd693d55d9ba41e69f543cf41a4071f"
             ),
         },
         intent_id=intent_id,
@@ -306,7 +308,7 @@ class TradeGuardTests(unittest.TestCase):
             trade_guard,
             "_build_contract_client",
             return_value=(fake_api, fake_client),
-        ):
+        ) as build_client:
             _api, _client, returned_endpoint, body = (
                 trade_guard._prepare_order_trade_request(
                     market="futures",
@@ -322,9 +324,30 @@ class TradeGuardTests(unittest.TestCase):
                     },
                 )
             )
+        build_client.assert_called_once_with("main", trading_mode="demo")
         self.assertIs(returned_endpoint, endpoint)
         self.assertEqual(body["symbol"], "BTCSUSDT")
         fake_client.preview_trade_endpoint.assert_not_called()
+
+    def test_demo_confirmation_and_reconciliation_use_the_saved_intent_mode(self) -> None:
+        intent = v2_manual_intent(trading_mode="demo")
+        args = argparse.Namespace(
+            intent_id="intent-v2", risk_signature=intent["prepared_artifact_digest"],
+            trading_mode="demo", confirm_demo=True, confirm_live=False, pretty=False,
+        )
+        client = mock.Mock()
+        client.confirm_trade_intent.return_value = {"ok": False, "trade_status": "REVIEW_REQUIRED"}
+        client.reconcile_trade_intent.return_value = {"ok": False, "trade_status": "REVIEW_REQUIRED"}
+        with (
+            mock.patch.object(trade_guard, "load_manual_intent", return_value=intent),
+            mock.patch.object(trade_guard, "_build_contract_client", return_value=(mock.Mock(), client)) as build_client,
+            mock.patch.object(trade_guard, "_output_json"),
+        ):
+            self.assertEqual(trade_guard.cmd_confirm_mutation(args, now_ms=200), 1)
+            self.assertEqual(trade_guard.cmd_reconcile_intent(args, now_ms=200), 1)
+        self.assertEqual(build_client.call_args_list, [mock.call("profile-id", trading_mode="demo")] * 2)
+        client.confirm_trade_intent.assert_called_once()
+        client.reconcile_trade_intent.assert_called_once()
 
     def test_prepare_order_rejects_missing_required_fields(self) -> None:
         cases = (
@@ -510,7 +533,7 @@ class TradeGuardTests(unittest.TestCase):
 
     def test_preview_order_uses_facade_persisted_intent_and_returns_analysis_output(self) -> None:
         args = mock.Mock(
-            profile="demo",
+            profile="profile-id",
             market="futures",
             order_json=json.dumps(
                 {
@@ -542,6 +565,7 @@ class TradeGuardTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tempdir:
             with mock.patch.dict(os.environ, {"WEEX_TRADER_SKILL_HOME": tempdir}, clear=False):
+                save_profile_metadata(ProfileMetadata(profile_id="profile-id", name="demo"))
                 with mock.patch.object(trade_guard, "TradeDataAggregator", return_value=aggregator_instance), mock.patch.object(
                     trade_guard,
                     "_preview_manual_order_trade",
@@ -557,7 +581,7 @@ class TradeGuardTests(unittest.TestCase):
                             "quantity": "0.01",
                         },
                     ),
-                ):
+                ) as prepare:
                     with mock.patch.object(trade_guard.analysis, "analyze_order_risk", return_value=analysis_payload):
                         stream = io.StringIO()
                         with mock.patch.object(sys, "stdout", stream):
@@ -565,6 +589,8 @@ class TradeGuardTests(unittest.TestCase):
                         saved_intent = intent_state.load_manual_intent(now_ms=1000)
 
         self.assertEqual(exit_code, 0)
+        self.assertEqual(aggregator_instance.collect_order_risk_payload.call_args.kwargs["profile_name"], "profile-id")
+        self.assertEqual(prepare.call_args.kwargs["profile_name"], "profile-id")
         self.assertEqual(saved_intent["intent_version"], 2)
         self.assertNotIn("risk_signature", saved_intent)
         payload = json.loads(stream.getvalue())
@@ -620,6 +646,7 @@ class TradeGuardTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tempdir:
             with mock.patch.dict(os.environ, {"WEEX_TRADER_SKILL_HOME": tempdir}, clear=False):
+                save_profile_metadata(ProfileMetadata(profile_id="profile-id", name="demo-profile"))
                 with mock.patch.object(trade_guard, "TradeDataAggregator", return_value=aggregator_instance), mock.patch.object(
                     trade_guard,
                     "_preview_manual_order_trade",
@@ -652,7 +679,7 @@ class TradeGuardTests(unittest.TestCase):
         self.assertNotIn("Trading mode: demo;", payload["user_confirmation"]["reply_instruction"])
         self.assertNotIn("Trading environment:", payload["user_confirmation"]["reply_instruction"])
         aggregator_instance.collect_order_risk_payload.assert_called_once_with(
-            profile_name="demo-profile",
+            profile_name="profile-id",
             market="futures",
             trading_mode="demo",
             raw_order={
@@ -707,6 +734,7 @@ class TradeGuardTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tempdir:
             with mock.patch.dict(os.environ, {"WEEX_TRADER_SKILL_HOME": tempdir}, clear=False):
+                save_profile_metadata(ProfileMetadata(profile_id="profile-id", name="demo"))
                 with mock.patch.object(trade_guard, "TradeDataAggregator", return_value=aggregator_instance), mock.patch.object(
                     trade_guard,
                     "_preview_manual_order_trade",
@@ -773,6 +801,7 @@ class TradeGuardTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tempdir:
             with mock.patch.dict(os.environ, {"WEEX_TRADER_SKILL_HOME": tempdir}, clear=False):
+                save_profile_metadata(ProfileMetadata(profile_id="profile-id", name="demo"))
                 with mock.patch.object(trade_guard, "TradeDataAggregator", return_value=aggregator_instance), mock.patch.object(
                     trade_guard,
                     "_preview_manual_order_trade",
@@ -920,7 +949,7 @@ class TradeGuardTests(unittest.TestCase):
 
     def test_preview_tp_sl_uses_facade_persisted_intent_and_returns_confirmation_fields(self) -> None:
         args = mock.Mock(
-            profile="demo",
+            profile="profile-id",
             language="zh",
             tp_sl_json=json.dumps(
                 {
@@ -928,7 +957,7 @@ class TradeGuardTests(unittest.TestCase):
                     "clientAlgoId": "mon_price_demo",
                     "planType": "TAKE_PROFIT",
                     "triggerPrice": "2500",
-                    "executePrice": "0",
+                    "executePrice": 0.0,
                     "quantity": "0",
                     "positionSide": "SHORT",
                     "triggerPriceType": "CONTRACT_PRICE",
@@ -958,6 +987,7 @@ class TradeGuardTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tempdir:
             with mock.patch.dict(os.environ, {"WEEX_TRADER_SKILL_HOME": tempdir}, clear=False):
+                save_profile_metadata(ProfileMetadata(profile_id="profile-id", name="demo"))
                 with mock.patch.object(trade_guard, "TradeDataAggregator", return_value=aggregator_instance), mock.patch.object(
                     trade_guard,
                     "_preview_manual_tp_sl_trade",
@@ -967,7 +997,7 @@ class TradeGuardTests(unittest.TestCase):
                         persist=True,
                         risk_facts={"quantity_mode": "full_position"},
                     ),
-                ):
+                ) as prepare:
                     with mock.patch.object(trade_guard.analysis, "analyze_account_risk", return_value=analysis_payload):
                         stream = io.StringIO()
                         with mock.patch.object(sys, "stdout", stream):
@@ -976,12 +1006,17 @@ class TradeGuardTests(unittest.TestCase):
 
         payload = json.loads(stream.getvalue())
         self.assertEqual(exit_code, 0)
+        self.assertEqual(aggregator_instance.collect_account_risk_payload.call_args.kwargs["profile_name"], "profile-id")
+        self.assertEqual(aggregator_instance.collect_account_risk_payload.call_args.kwargs["language"], "zh")
+        self.assertEqual(prepare.call_args.kwargs["profile_name"], "profile-id")
+        self.assertEqual(prepare.call_args.kwargs["raw_order"]["executePrice"], "0.0")
         self.assertEqual(saved_intent["intent_version"], 2)
         self.assertEqual(saved_intent["tool_name"], "trade_place_tp_sl")
         self.assertEqual(payload["intent_id"], "intent-v2")
         self.assertEqual(payload["risk_signature"], "sha256:" + "6" * 64)
         self.assertEqual(payload["mutation_preview"]["risk"], saved_intent["risk_facts"])
         self.assertIn("risk_signature", payload)
+        self.assertEqual(payload["language"], "zh")
         self.assertEqual(payload["user_environment_prefix"], "当前交易环境：真实盘")
         self.assertEqual(payload["user_confirmation"]["reply_text"], "确认")
         self.assertIn("全部仓位", payload["user_confirmation"]["reply_instruction"])
@@ -1007,6 +1042,23 @@ class TradeGuardTests(unittest.TestCase):
         self.assertNotIn("quantity", omitted)
         self.assertEqual(zero["quantity"], "0")
 
+    def test_tp_sl_full_position_rejects_limit_price_and_accepts_exact_quantity(self) -> None:
+        order = {
+            "symbol": "ETHUSDT",
+            "clientAlgoId": "limit-tp",
+            "planType": "TAKE_PROFIT",
+            "triggerPrice": "2500",
+            "executePrice": 0.00001,
+            "positionSide": "SHORT",
+        }
+        for fields in ({}, {"quantity": "0.00"}):
+            with self.subTest(fields=fields):
+                with self.assertRaisesRegex(trade_guard.AggregationInputError, "Full-position TP/SL requires market"):
+                    trade_guard._normalize_tp_sl_order({**order, **fields})
+        exact = trade_guard._normalize_tp_sl_order({**order, "quantity": "0.01"})
+        self.assertEqual(exact["executePrice"], "0.00001")
+        self.assertEqual(exact["quantity"], "0.01")
+
     def test_tp_sl_confirmation_explicitly_warns_when_quantity_targets_full_position(self) -> None:
         confirmation = trade_guard._build_user_confirmation(
             "zh",
@@ -1027,6 +1079,104 @@ class TradeGuardTests(unittest.TestCase):
 
         self.assertIn("全部仓位", confirmation["reply_instruction"])
 
+    def test_tp_sl_confirmation_shows_effective_conditions_from_the_durable_intent(self) -> None:
+        intent = v2_manual_intent(tool_name="trade_place_tp_sl")
+        canonical = {
+            "symbol": "ETHUSDT", "plan_type": "STOP_LOSS", "position_side": "SHORT",
+            "trigger_price": "2501", "trigger_price_type": "MARK_PRICE",
+            "execute_price": "2511", "quantity_mode": "exact", "quantity": "0.125",
+        }
+        intent["prepared_mutation"]["canonical_arguments"].update(canonical)
+        intent["direct_arguments"].update(canonical)
+        for language, details in (
+            ("zh", ("止损", "空仓", "标记价", "限价")),
+            ("en", ("stop-loss", "short", "mark price", "limit")),
+        ):
+            with self.subTest(language=language):
+                fields = trade_guard._manual_mutation_preview_fields(intent, language=language)
+                projection = fields["mutation_preview"]["summary"].get("tp_sl")
+                self.assertEqual(projection, {**canonical, "execution_mode": "LIMIT"})
+                confirmation = trade_guard._build_user_confirmation(
+                    language,
+                    environment={"trading_mode": "live", "uses_real_funds": True},
+                    preview_context={
+                        **fields, "order_preview": {
+                            "symbol": "OLD", "planType": "TAKE_PROFIT", "triggerPrice": "1000",
+                            "positionSide": "LONG", "quantity": "0",
+                        },
+                    },
+                )["reply_instruction"]
+                for text in ("ETHUSDT", "2501", "2511", "0.125", *details):
+                    self.assertIn(text, confirmation.lower() if language == "en" and text in details else confirmation)
+                self.assertNotIn("OLD", confirmation)
+                self.assertNotIn("1000", confirmation)
+
+    def test_ordinary_order_confirmation_displays_bound_validity_and_attached_triggers(self) -> None:
+        intent = v2_manual_intent()
+        intent["direct_arguments"].update({
+            "time_in_force": "POST_ONLY", "tp_trigger_price": "50000", "tp_working_type": "MARK_PRICE",
+            "sl_trigger_price": "41000",
+        })
+        for language, words in (("zh", ("标记价", "合约价")), ("en", ("mark price", "contract price"))):
+            with self.subTest(language=language):
+                fields = trade_guard._manual_mutation_preview_fields(intent, language=language)
+                self.assertEqual(fields["mutation_preview"]["summary"].get("order"), {
+                    "time_in_force": "POST_ONLY", "tp_trigger_price": "50000", "tp_working_type": "MARK_PRICE",
+                    "sl_trigger_price": "41000", "sl_working_type": "CONTRACT_PRICE",
+                })
+                text = trade_guard._build_user_confirmation(
+                    language, environment={"trading_mode": "live", "uses_real_funds": True},
+                    preview_context={
+                        **fields, "order_preview": {"symbol": "BTCUSDT", "type": "LIMIT", "side": "BUY",
+                                                    "time_in_force": "IOC", "tp_trigger_price": "60000"},
+                    },
+                )["reply_instruction"]
+                for value in ("POST_ONLY", "50000", "41000", *words):
+                    self.assertIn(value, text)
+                self.assertNotIn("60000", text)
+                self.assertNotIn("IOC", text)
+
+    def test_explicit_confirmation_timeout_reaches_both_local_mcp_settings(self) -> None:
+        import weex_contract_api as contract
+        import weex_spot_api as spot
+
+        variants = (
+            ("confirm-order", "spot", "trade_place_order", spot, "WeexSpotClient"),
+            ("confirm-mutation", "futures", "trade_place_order", contract, "WeexContractClient"),
+            ("confirm-tp-sl", "futures", "trade_place_tp_sl", contract, "WeexContractClient"),
+        )
+        signature = "sha256:" + "6" * 64
+        for command, market, tool, api, client_name in variants:
+            with self.subTest(command=command):
+                try:
+                    args = trade_guard.build_parser().parse_args([
+                        command, "--intent-id", "intent-v2", "--risk-signature", signature,
+                        "--trading-mode", "live", "--confirm-live", "--timeout", "45.5",
+                    ])
+                except SystemExit as exc:
+                    self.fail(f"{command} rejected the explicit timeout: {exc.code}")
+                profile = ProfileMetadata(profile_id="profile-id", name="fixture")
+                client = mock.Mock()
+                client.confirm_trade_intent.return_value = {"ok": True, "data": {"status": "accepted"}}
+                with (
+                    mock.patch.object(trade_guard, "load_manual_intent",
+                                      return_value=v2_manual_intent(market=market, tool_name=tool)),
+                    mock.patch.object(api, "refresh_agent_records"),
+                    mock.patch.object(api, "ensure_private_runtime_ready"),
+                    mock.patch.object(api, "resolve_runtime_profile", return_value=profile),
+                    mock.patch.object(api, client_name, return_value=client) as constructor,
+                    mock.patch.dict(os.environ, {"WEEX_API_TIMEOUT": "5"}),
+                    mock.patch.object(sys, "stdout", io.StringIO()),
+                ):
+                    handler = getattr(trade_guard, "cmd_" + command.replace("-", "_"))
+                    self.assertEqual(handler(args, now_ms=200), 0)
+                    kwargs = constructor.call_args.kwargs
+                    self.assertEqual(kwargs["timeout"], 45.5)
+                    self.assertEqual(kwargs["mcp_trade_settings_factory"]().timeout_seconds, 45.5)
+                client.confirm_trade_intent.assert_called_once_with(
+                    intent_id="intent-v2", prepared_artifact_digest=signature,
+                )
+
     def test_v2_confirm_order_uses_only_intent_id_and_prepared_digest(self) -> None:
         args = mock.Mock(
             intent_id="intent-v2",
@@ -1040,7 +1190,8 @@ class TradeGuardTests(unittest.TestCase):
         client = mock.Mock()
         client.confirm_trade_intent.return_value = {
             "ok": True,
-            "data": {"status": "accepted"},
+            "data": {"status": "accepted", "upstream_order_id": "42"},
+            "legacy_data": {"orderId": "42", "clientOrderId": "guard-v2", "success": True},
             "outcome": {
                 "class": "accepted",
                 "write_attempted": True,
@@ -1076,7 +1227,20 @@ class TradeGuardTests(unittest.TestCase):
         )
         payload = json.loads(stream.getvalue())
         self.assertTrue(payload["ok"])
+        self.assertEqual(payload["status"], "accepted")
+        self.assertEqual(payload["upstream_order_id"], "42")
+        self.assertEqual(payload["orderId"], "42")
+        self.assertEqual(payload["clientOrderId"], "guard-v2")
         self.assertEqual(payload["user_environment_prefix"], "Current trading mode: real trading")
+
+    def test_confirm_payload_keeps_legacy_array_and_typed_items(self) -> None:
+        items = [{"status": "accepted", "upstream_order_id": "42"}]
+        legacy = [{"success": True, "orderId": 42}]
+        payload = trade_guard._trade_execution_payload(
+            {"ok": True, "data": {"status": "accepted", "items": items}, "legacy_data": legacy},
+            operation_label="TP/SL",
+        )
+        self.assertEqual(payload, {"status": "accepted", "items": items, "result": legacy})
 
     def test_v2_confirm_tp_sl_uses_same_durable_intent_kernel(self) -> None:
         args = mock.Mock(
@@ -1156,7 +1320,7 @@ class TradeGuardTests(unittest.TestCase):
                     "market": "futures",
                     "trading_mode": "live",
                     "prepared_artifact_digest": "sha256:" + "6" * 64,
-                    "profile_binding": {"profile_name": "main"},
+                    "profile_binding": {"profile_id": "original-account-id", "profile_name": "former-name"},
                     "legacy": None,
                 }
                 args = mock.Mock(
@@ -1190,11 +1354,12 @@ class TradeGuardTests(unittest.TestCase):
                         trade_guard,
                         "_build_contract_client",
                         return_value=(mock.Mock(), client),
-                    ),
+                    ) as build_client,
                     mock.patch.object(trade_guard, "_output_json"),
                 ):
                     code = trade_guard.cmd_confirm_mutation(args, now_ms=200)
                 self.assertEqual(code, 0)
+                build_client.assert_called_once_with("original-account-id", trading_mode="live")
                 client.confirm_trade_intent.assert_called_once_with(
                     intent_id="intent-v2",
                     prepared_artifact_digest="sha256:" + "6" * 64,
@@ -1248,6 +1413,51 @@ class TradeGuardTests(unittest.TestCase):
         aggregator.assert_not_called()
         preview.assert_not_called()
 
+    def test_monitor_preview_requires_bound_future_cutoff_before_risk_reads(self) -> None:
+        receipt = "sha256:" + "a" * 64
+        for profile_binding, cutoff in ((receipt, None), (None, 1100), (receipt, 1000)):
+            with self.subTest(profile_binding=profile_binding, cutoff=cutoff):
+                args = mock.Mock(
+                    profile="demo", market="futures", order_json="{}", ttl_seconds=300, pretty=False,
+                    account_binding=profile_binding, monitor_deadline_ms=cutoff,
+                )
+                with (
+                    mock.patch.object(trade_guard, "_ensure_no_unresolved_mcp_trade"),
+                    mock.patch.object(trade_guard, "_manual_preview_profile_id", return_value="profile-id"),
+                    mock.patch.object(
+                        trade_guard, "TradeDataAggregator",
+                        side_effect=AssertionError("An invalid monitor deadline reached risk collection"),
+                    ) as aggregator,
+                    self.assertRaisesRegex(trade_guard.AggregationInputError, "deadline"),
+                ):
+                    trade_guard.cmd_preview_order(args, now_ms=1000)
+                aggregator.assert_not_called()
+
+    def test_monitor_preview_rejects_rebound_preparation_before_saving(self) -> None:
+        binding = "sha256:" + "a" * 64
+        prepared = v2_manual_intent()
+        with mock.patch.object(trade_guard, "save_unclaimed_intent") as save:
+            with self.assertRaisesRegex(trade_guard.AggregationInputError, "account binding"):
+                trade_guard._save_monitor_bound_preview(prepared, now_ms=200, account_binding=binding)
+        save.assert_not_called()
+
+    def test_discard_preview_cli_is_local_and_rejects_the_old_confirmation(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tempdir,
+            mock.patch.object(trade_guard, "_build_contract_client") as build_client,
+            mock.patch.object(sys, "stdout", new_callable=io.StringIO) as stream,
+        ):
+            with mock.patch.dict(os.environ, {"WEEX_TRADER_SKILL_HOME": tempdir}):
+                now_ms = int(trade_guard.time.time() * 1000)
+                intent = v2_manual_intent(expires_at=now_ms + 10_000)
+                intent_state.save_unclaimed_intent(intent, now_ms=now_ms)
+                binding = ["--intent-id", intent["intent_id"], "--risk-signature", intent["prepared_artifact_digest"]]
+                self.assertEqual(trade_guard.main(["discard-preview", *binding]), 0)
+                self.assertEqual(json.loads(stream.getvalue())["status"], "DISCARDED")
+                self.assertEqual(trade_guard.main(["confirm-order", *binding, "--confirm-live"]), 1)
+                intent_state.ensure_manual_intent_slot_available(now_ms=now_ms + 1)
+        build_client.assert_not_called()
+
     def test_reconcile_command_accepts_only_intent_id_and_uses_facade(self) -> None:
         args = mock.Mock(
             intent_id="intent-v2",
@@ -1262,7 +1472,7 @@ class TradeGuardTests(unittest.TestCase):
             "trade_status": "REVIEW_REQUIRED",
             "review_required": True,
         }
-        intent = v2_manual_intent()
+        intent = v2_manual_intent(profile_name="former-name")
         intent["state"] = "REVIEW_REQUIRED"
         intent["confirmed_at"] = 150
         intent["grant"] = {
@@ -1296,11 +1506,12 @@ class TradeGuardTests(unittest.TestCase):
                         trade_guard,
                         "_build_contract_client",
                         return_value=(mock.Mock(), client),
-                    ),
+                    ) as build_client,
                     mock.patch.object(sys, "stdout", stream),
                 ):
                     exit_code = trade_guard.cmd_reconcile_intent(args, now_ms=200)
         self.assertEqual(exit_code, 1)
+        build_client.assert_called_once_with("profile-id", trading_mode="live")
         client.reconcile_trade_intent.assert_called_once_with(
             intent_id="intent-v2"
         )
@@ -1394,6 +1605,8 @@ class TradeGuardTests(unittest.TestCase):
 
         payload = json.loads(stream.getvalue())
         self.assertEqual(exit_code, 0)
+        self.assertEqual(aggregator_instance.collect_account_risk_payload.call_args.kwargs["language"], "zh")
+        self.assertEqual(payload["language"], "zh")
         self.assertEqual(payload["user_environment_prefix"], "当前交易环境：真实盘")
         self.assertNotIn("user_confirmation", payload)
         self.assertIn("low_free_balance", stream.getvalue())

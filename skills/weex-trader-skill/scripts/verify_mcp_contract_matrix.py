@@ -152,14 +152,25 @@ def _read_pin(trader: Path) -> dict[str, Any]:
         if not _is_digest(pin[field]) or _load_object(references / filename)[field] != pin[field]:
             raise ValueError(f"Trader revision has a mismatched {field}")
     profiles = {}
+    public_seen = False
     for profile in pin["compatibility_profiles"]:
         mode = profile["trade_enabled"]
+        kind = profile.get("runtime_profile")
         if (
             type(mode) is not bool
-            or mode in profiles
+            or kind not in ("local_user", "default")
             or not _is_digest(profile["manifest_digest"])
             or not _is_digest(profile["boundary_static_manifest_digest"])
         ):
+            raise ValueError("Trader revision has invalid compatibility profile evidence")
+        if kind == "default":
+            if public_seen or mode or profile.get("tool_count") != 13:
+                raise ValueError("Trader revision has invalid compatibility profile evidence")
+            public_seen = True
+            # This matrix compares Local read/Trade modes. The public
+            # composition is verified separately against the installed wheel.
+            continue
+        if mode in profiles:
             raise ValueError("Trader revision has invalid compatibility profile evidence")
         profiles[mode] = profile
     if set(profiles) != set(_MODES):

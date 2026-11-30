@@ -133,7 +133,7 @@
       ]
     },
     "references/mcp-boundary-contract-v2.json": {
-      "role": "Current user-confirmed but non-active MCP/Trader candidate contract for package 0.3.4 and grant v2, including terminal receipts, restart recovery, Host-private reconciliation with closed safe evidence, Gateway grant construction, manual intent binding, and the unchanged 14 Direct mutation tools and compatibility digests.",
+      "role": "Non-active MCP/Trader candidate contract for local verification of unified package 0.3.21 and grant v2, including terminal receipts, restart recovery, Host-private reconciliation with closed safe evidence, Gateway grant construction, manual intent binding, local reviewed archival, and the unchanged 14 Direct mutation tool definitions.",
       "when": [
         "implementing or reviewing the coordinated MCP and Trader boundary migration",
         "checking the exact candidate Direct tool, owner, grant terminal, recovery, outcome, and permission contracts",
@@ -164,7 +164,7 @@
       ]
     },
     "references/mcp-compat-field-inventory-v1.json": {
-      "role": "Reviewed 79-capability, 2448-field legacy response inventory bound to fixed catalog and facade evidence digests.",
+      "role": "Reviewed 79-capability, 2450-field legacy response inventory bound to fixed catalog and facade evidence digests.",
       "when": [
         "checking exact legacy success, error, transport, schema-error, and dry-run field coverage",
         "reviewing any raw-removal or compatibility projection change"
@@ -482,19 +482,23 @@
       ]
     },
     "scripts/weex_runtime_setup.py": {
-      "role": "Cross-platform one-command runtime setup helper that installs only the existing lockfile and refreshes Local MCP readiness without installing the MCP candidate.",
+      "role": "Install locked Python prerequisites and a verified bundled or explicitly supplied local MCP wheel.",
       "when": [
         "installing requirements.lock into the active interpreter with hash verification",
         "repairing a missing pip via ensurepip before installation",
         "preparing private contract or spot CLI prerequisites",
-        "reporting Local MCP readiness after setup without changing MCP installation state"
+        "reporting Local MCP readiness after prerequisite setup",
+        "installing a bundled or explicitly supplied local MCP wheel with hash verification and no package index"
       ],
       "depends_on": [
         "scripts/weex_agent_state.py",
+        "scripts/weex_gui_bootstrap.py",
+        "references/mcp-capability-mapping.json",
         "requirements.txt",
         "requirements.lock"
       ],
       "surface": [
+        "--mcp-wheel",
         "build_setup_report",
         "run_command",
         "main"

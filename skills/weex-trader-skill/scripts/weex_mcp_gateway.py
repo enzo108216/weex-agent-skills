@@ -10,15 +10,27 @@ from __future__ import annotations
 import hashlib
 import hmac
 import importlib
+import importlib.util
 import json
 import math
 import re
+import sys
 import time
 from dataclasses import dataclass
 from importlib import metadata
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
+
+from weex_url_policy import (
+    BaseUrlPolicyError,
+    FUTURES_DEMO_API_ORIGINS,
+    resolve_futures_demo_base_url,
+    uses_futures_demo_hostname,
+    uses_futures_production_hostname,
+)
 
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
@@ -26,6 +38,13 @@ MAPPING_PATH = SKILL_ROOT / "references" / "mcp-capability-mapping.json"
 BOUNDARY_CONTRACT_PATH = SKILL_ROOT / "references" / "mcp-boundary-contract-v2.json"
 EXPECTED_MAPPING_VERSION = "trader-mcp-capability-v2"
 LOCAL_RUNTIME_PROFILE = "local_user"
+PUBLIC_RUNTIME_PROFILE = "default"
+_OFFICIAL_DEMO_TOOL_PATHS = {
+    "account_get_balance": "/capi/v3/account/balance",
+    "account_get_positions": "/capi/v3/account/position/allPosition",
+    "account_get_orders": "/capi/v3/order/history",
+    "trade_place_order": "/capi/v3/order",
+}
 DEFAULT_SPOT_BASE_URL = "https://api-spot.weex.com"
 DEFAULT_FUTURES_BASE_URL = "https://api-contract.weex.com"
 _PACKAGE_VERSION_PATTERN = re.compile(
@@ -68,9 +87,20 @@ _ACCOUNT_BINDING_DOMAIN = b"weex-trader-local-mcp-account-binding-v1\0"
 _CREDENTIAL_BINDING_DOMAIN = b"weex-trader-local-mcp-credential-binding-v1\0"
 _CREDENTIAL_FINGERPRINT_DOMAIN = b"weex-trader-local-mcp-credential-v2\0"
 _PREVIOUS_RECONCILIATION_BOUNDARY_DIGESTS = (
+    "sha256:50ab356f9111213320c8f0dd140c2a494bc0611d88c39dff390bdec8d61e8c58",
+    "sha256:3c84f0c2017dc6f6b2a42b235463489fe10ca07a808330ea1d6c25b832214c09",
+    "sha256:f257b07c480e0306ae6038edd10f59cd9198d36dc691f0e8b70b4d525db24cc8",
+    "sha256:4c84e71807ca11f2b2d899be57d4ace8b49bf6ae9f6634f17bd9b23c21b06c32",
+    "sha256:6e09f652bf7d640b66b5c747133f1050abc2b632fc1dc901d4b2bb339b9d5f77",
+    "sha256:4c7c053d1a69eed703cdcc6d8557e697c9ab28ea40c06ac46088c5854a918ba7",
+    "sha256:f2a767da4decb98f99766c55302ea2b6f35fe1c65efd170fc044d8006c9b0038",
+    "sha256:1c17878863b52b5485486af96a6d15f47e10e93d1ffdfab7941598833412ca5d",
+    "sha256:0a3c33d12f3c793fa80a042168a3f991e442b1f9f664a3efcb1a5e0da0ce9deb",
+    "sha256:15a8e64916a3227b32c431afae9b6b9de55ca350cf2291c6722f33694b828e38",
     "sha256:a6762cafe7b9338b658252e6048582c2be8fca0bc1b5c730223ff807868be9b9",
     "sha256:a08c5997ab1ef4698ad1bd37ff89378fedf340600dde668d0f9fc5fc256b7b10",
     "sha256:23c0fa218f2dcb3024b3067f8456d17e3f968ca63a7d9409e7b5a36ed9b0fc53",
+    "sha256:fb84785970590dfd5d0f2bb5dc99dbf8f2de5f14a72afd94abd84d4a5b2ee347",
 )
 
 
@@ -97,29 +127,175 @@ class _McpRuntime:
     ResolvedWeexCredential: Any
     SecretProviderError: Any
     ExecutionGrant: Any
+    build_default_service: Any = None
+
+
+class _VerifiedMcpSourceLoader(SourceFileLoader):
+    def __init__(self, name: str, path: Path, digest: str) -> None:
+        super().__init__(name, str(path))
+        self._verified_mcp_source_digest = digest
+
+    def get_code(self, fullname: str) -> Any:
+        source = self.get_data(self.path)
+        if hashlib.sha256(source).hexdigest() != self._verified_mcp_source_digest:
+            raise ImportError("WEEX MCP source changed after verification.")
+        return self.source_to_code(source, self.path)
+
+
+class _VerifiedMcpSourceFinder:
+    def __init__(self, site: Path, manifest: dict[str, str]) -> None:
+        self._verified_mcp_sources = (site, dict(manifest))
+
+    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
+        if fullname != "weex_mcp" and not fullname.startswith("weex_mcp."):
+            return None
+        site, manifest = self._verified_mcp_sources
+        stem = fullname.replace(".", "/")
+        for relative in (f"{stem}/__init__.py", f"{stem}.py"):
+            digest = manifest.get(relative)
+            if digest is not None:
+                source = site / relative
+                loader = _VerifiedMcpSourceLoader(fullname, source, digest)
+                return importlib.util.spec_from_file_location(fullname, source, loader=loader)
+        raise ModuleNotFoundError("WEEX MCP module is not in the verified wheel.", name=fullname)
+
+
+def _verify_installed_artifact(site: Path, expected_version: str) -> dict[str, str]:
+    candidate = _load_default_mapping().get("verified_mcp_candidate")
+    manifest = candidate.get("installed_files_sha256") if isinstance(candidate, dict) else None
+    dist_info = f"weex_mcp-{expected_version}.dist-info/"
+    metadata_files = {dist_info + name for name in ("METADATA", "WHEEL", "entry_points.txt")}
+    if (
+        not isinstance(candidate, dict)
+        or candidate.get("package_version") != expected_version
+        or not isinstance(manifest, dict)
+        or not {"weex_mcp/__init__.py", dist_info + "METADATA"} <= manifest.keys()
+        or any(
+            not isinstance(name, str)
+            or not (
+                re.fullmatch(r"weex_mcp/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.py", name)
+                or name in metadata_files
+            )
+            or not isinstance(digest, str)
+            or _HEX_64_PATTERN.fullmatch(digest) is None
+            for name, digest in manifest.items()
+        )
+    ):
+        raise McpGatewayError("mcp_mapping_invalid", "The verified WEEX MCP file manifest is invalid.")
+    try:
+        package_files = {
+            file.relative_to(site).as_posix()
+            for file in (site / "weex_mcp").rglob("*")
+            if (file.is_file() or file.is_symlink())
+            and not (file.suffix == ".pyc" and file.parent.name == "__pycache__")
+        }
+        if package_files != {name for name in manifest if name.startswith("weex_mcp/")}:
+            raise ValueError("installed file inventory differs")
+        for name, digest in manifest.items():
+            path = site / name
+            if path.resolve(strict=True) != path or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                raise ValueError("installed file digest differs")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise McpGatewayError(
+            "mcp_artifact_mismatch",
+            "The installed WEEX MCP files do not match the verified wheel. Reinstall the pinned wheel.",
+        ) from exc
+    return manifest
+
+
+def _require_origin_only_routes(*urls: str) -> None:
+    if any(urlsplit(url).path not in {"", "/"} for url in urls):
+        raise McpGatewayError(
+            "mcp_route_prefix_unsupported",
+            "The verified MCP requires an HTTPS origin without a path prefix. "
+            "Review the API route on the saved profile; no request was sent.",
+        )
+
+
+def _require_runtime_package(expected_version: str) -> Path:
+    try:
+        try:
+            distribution = metadata.distribution("weex-mcp")
+        except metadata.PackageNotFoundError as exc:
+            raise McpGatewayError(
+                "mcp_package_missing",
+                "The required WEEX MCP package is not installed for this interpreter.",
+            ) from exc
+        installed_version = distribution.version
+        if _safe_package_version(installed_version) is None:
+            raise ValueError("missing or invalid installed package version")
+        if installed_version != expected_version:
+            raise McpGatewayError(
+                "mcp_version_mismatch",
+                "The installed WEEX MCP package version does not match the verified contract.",
+            )
+
+        init_file = "weex_mcp/__init__.py"
+        if not any(str(file) == init_file for file in distribution.files or ()):
+            raise ValueError("missing installed package record")
+        package = Path(distribution.locate_file("")).resolve() / "weex_mcp"
+        spec = importlib.util.find_spec("weex_mcp")
+        if (
+            spec is None
+            or spec.origin is None
+            or Path(spec.origin).resolve(strict=True) != package / "__init__.py"
+            or [Path(entry).resolve(strict=True) for entry in spec.submodule_search_locations or ()] != [package]
+        ):
+            raise ValueError("unexpected package import origin")
+
+        manifest = _verify_installed_artifact(package.parent, expected_version)
+        # Python can retain modules imported before this verified runtime started.
+        for name, module in tuple(sys.modules.items()):
+            if name != "weex_mcp" and not name.startswith("weex_mcp."):
+                continue
+            fields = vars(module) if module is not None else {}
+            module_path = fields.get("__file__")
+            if not isinstance(module_path, str):
+                raise ValueError("unexpected cached module origin")
+            loaded = Path(module_path).resolve(strict=True)
+            if not loaded.is_relative_to(package):
+                raise ValueError("unexpected cached module origin")
+            expected = manifest.get(loaded.relative_to(package.parent).as_posix())
+            if expected is None or getattr(fields.get("__loader__"), "_verified_mcp_source_digest", None) != expected:
+                raise McpGatewayError(
+                    "mcp_artifact_mismatch",
+                    "WEEX MCP was already loaded outside the verified runtime. Restart Trader in the pinned environment.",
+                )
+        if not any(
+            getattr(finder, "_verified_mcp_sources", None) == (package.parent, manifest)
+            for finder in sys.meta_path
+        ):
+            # The package-scoped loader also covers lazy imports and never reads bytecode caches.
+            sys.meta_path.insert(0, _VerifiedMcpSourceFinder(package.parent, manifest))
+        return package
+    except McpGatewayError:
+        raise
+    except Exception as exc:
+        raise McpGatewayError(
+            "mcp_runtime_incompatible",
+            "Python is not loading the installed WEEX MCP package.",
+        ) from exc
+
+
+def _import_runtime_module(package: Path, name: str) -> Any:
+    spec = importlib.util.find_spec(name)
+    expected = package / (name.removeprefix("weex_mcp.") + ".py")
+    if spec is None or spec.origin is None or Path(spec.origin).resolve(strict=True) != expected:
+        raise ValueError("unexpected module import origin")
+    return importlib.import_module(name)
 
 
 def _load_default_runtime(expected_version: str) -> _McpRuntime:
+    package = _require_runtime_package(expected_version)
     try:
-        installed_version = metadata.version("weex-mcp")
-    except metadata.PackageNotFoundError as exc:
-        raise McpGatewayError(
-            "mcp_package_missing",
-            "The required WEEX MCP package is not installed for this interpreter.",
-        ) from exc
-    if installed_version != expected_version:
-        raise McpGatewayError(
-            "mcp_version_mismatch",
-            "The installed WEEX MCP package version does not match the verified contract.",
-        )
-    try:
-        local_module = importlib.import_module("weex_mcp.local")
-        settings_module = importlib.import_module("weex_mcp.settings")
-        context_module = importlib.import_module("weex_mcp.invocation_context")
-        secret_module = importlib.import_module("weex_mcp.secret_provider")
-        grant_module = importlib.import_module("weex_mcp.execution_authorization")
+        local_module = _import_runtime_module(package, "weex_mcp.local")
+        settings_module = _import_runtime_module(package, "weex_mcp.settings")
+        context_module = _import_runtime_module(package, "weex_mcp.invocation_context")
+        secret_module = _import_runtime_module(package, "weex_mcp.secret_provider")
+        grant_module = _import_runtime_module(package, "weex_mcp.execution_authorization")
+        public_service = _import_runtime_module(package, "weex_mcp.service").build_default_service
         return _McpRuntime(
-            package_version=installed_version,
+            package_version=expected_version,
             build_local_user_service=local_module.build_local_user_service,
             describe_request=local_module.describe_request,
             Settings=settings_module.Settings,
@@ -131,11 +307,35 @@ def _load_default_runtime(expected_version: str) -> _McpRuntime:
             ResolvedWeexCredential=secret_module.ResolvedWeexCredential,
             SecretProviderError=secret_module.SecretProviderError,
             ExecutionGrant=grant_module.ExecutionGrant,
+            build_default_service=public_service,
         )
     except Exception as exc:
         raise McpGatewayError(
             "mcp_runtime_incompatible",
             "The installed WEEX MCP package does not expose the required Local runtime API.",
+        ) from exc
+
+
+def load_persisted_grant_models(*, expected_version: str) -> Any:
+    """Load the DTOs used by the pinned local grant-store protocol."""
+    package = _require_runtime_package(expected_version)
+    try:
+        authorization = _import_runtime_module(package, "weex_mcp.execution_authorization")
+        execution = _import_runtime_module(package, "weex_mcp.trade_execution")
+        return SimpleNamespace(
+            Precondition=execution.Precondition,
+            PreparedMutation=execution.PreparedMutation,
+            ExecutionGrant=authorization.ExecutionGrant,
+            IssuedGrant=authorization.IssuedGrant,
+            GrantClaim=authorization.GrantClaim,
+            GrantTerminalReceipt=authorization.GrantTerminalReceipt,
+            GrantRecovery=authorization.GrantRecovery,
+            NOT_SENT_TERMINAL_OUTCOME_DIGEST=authorization.NOT_SENT_TERMINAL_OUTCOME_DIGEST,
+            verify_prepared_mutation=execution.verify_prepared_mutation,
+        )
+    except Exception as exc:
+        raise McpGatewayError(
+            "mcp_runtime_incompatible", "The verified WEEX MCP grant models are unavailable."
         ) from exc
 
 
@@ -209,6 +409,17 @@ def _canonical_digest(value: Any) -> str:
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
 
+def local_account_binding_digest(
+    *, profile_id: str, route_fingerprint: str, credential_fingerprint: str,
+) -> str:
+    return _canonical_digest({
+        "kind": "weex-local-account-binding-v1",
+        "profile_id": profile_id,
+        "route_fingerprint": route_fingerprint,
+        "credential_fingerprint": credential_fingerprint,
+    })
+
+
 def _safe_hmac(key: bytes, domain: bytes, value: str) -> bytes:
     return hmac.new(key, domain + value.encode("utf-8"), hashlib.sha256).digest()
 
@@ -222,6 +433,24 @@ def _profile_id_from_value(value: Any) -> str | None:
         value.get("profile_id") or value.get("id") if isinstance(value, Mapping) else getattr(value, "profile_id", None)
     )
     return raw if isinstance(raw, str) and raw else None
+
+
+def _require_demo_profile_origin(profile: Any, effective_futures_base_url: str) -> None:
+    saved_futures = (
+        profile.get("contract_base_url") if isinstance(profile, Mapping)
+        else getattr(profile, "contract_base_url", "")
+    )
+    if not (uses_futures_demo_hostname(effective_futures_base_url) or uses_futures_demo_hostname(saved_futures)):
+        return
+    try:
+        if effective_futures_base_url == resolve_futures_demo_base_url(profile):
+            return
+    except BaseUrlPolicyError:
+        pass
+    raise McpGatewayError(
+        "demo_profile_origin_mismatch",
+        "Use the futures demo origin configured for the saved profile.",
+    )
 
 
 def _safe_package_version(value: Any) -> str | None:
@@ -258,6 +487,7 @@ def _select_verified_candidate(
     mapping: Any,
     *,
     trade_enabled: bool,
+    runtime_profile: str = LOCAL_RUNTIME_PROFILE,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if not isinstance(mapping, dict) or mapping.get("mapping_version") != EXPECTED_MAPPING_VERSION:
         raise McpGatewayError("mcp_mapping_invalid", "The Trader MCP capability mapping version is not supported.")
@@ -316,19 +546,20 @@ def _select_verified_candidate(
     profiles = candidate.get("compatibility_profiles")
     if not isinstance(profiles, list):
         raise McpGatewayError("mcp_mapping_invalid", "The verified WEEX MCP profile matrix is invalid.")
-    seen: set[bool] = set()
+    seen: set[tuple[str, bool]] = set()
     selected: list[dict[str, Any]] = []
     for item in profiles:
         if (
             not isinstance(item, dict)
-            or item.get("runtime_profile") != LOCAL_RUNTIME_PROFILE
+            or item.get("runtime_profile") not in (LOCAL_RUNTIME_PROFILE, PUBLIC_RUNTIME_PROFILE)
             or not isinstance(item.get("trade_enabled"), bool)
         ):
             raise McpGatewayError("mcp_mapping_invalid", "The verified WEEX MCP profile matrix is invalid.")
         enabled = item["trade_enabled"]
-        if enabled in seen:
+        key = (item["runtime_profile"], enabled)
+        if key in seen or key == (PUBLIC_RUNTIME_PROFILE, True):
             raise McpGatewayError("mcp_mapping_invalid", "The verified WEEX MCP profile matrix is invalid.")
-        seen.add(enabled)
+        seen.add(key)
         if (
             isinstance(item.get("tool_count"), bool)
             or not isinstance(item.get("tool_count"), int)
@@ -343,11 +574,19 @@ def _select_verified_candidate(
         ):
             if _safe_digest(item.get(field)) is None:
                 raise McpGatewayError("mcp_mapping_invalid", "The verified WEEX MCP profile digest is invalid.")
-        if enabled is trade_enabled:
+        if key == (runtime_profile, trade_enabled):
             selected.append(dict(item))
-    if seen != {False, True} or len(selected) != 1:
+    local_profiles = {(LOCAL_RUNTIME_PROFILE, False), (LOCAL_RUNTIME_PROFILE, True)}
+    if seen not in (local_profiles, local_profiles | {(PUBLIC_RUNTIME_PROFILE, False)}) or len(selected) != 1:
         raise McpGatewayError("mcp_mapping_invalid", "The verified WEEX MCP profile matrix is incomplete.")
     return dict(candidate), selected[0]
+
+
+def _has_public_composition(candidate: Mapping[str, Any]) -> bool:
+    return any(
+        profile["runtime_profile"] == PUBLIC_RUNTIME_PROFILE
+        for profile in candidate["compatibility_profiles"]
+    )
 
 
 def _select_boundary_contract(
@@ -420,12 +659,16 @@ def _validate_active_manifest(
         "manifest_version": 2,
         "package_version": candidate["package_version"],
         "tool_contract_version": candidate["tool_contract_version"],
-        "runtime_profile": LOCAL_RUNTIME_PROFILE,
+        "runtime_profile": expected_profile["runtime_profile"],
         "trade_enabled": trade_enabled,
         "tools": names,
         "credential_modes": [],
         "delegated_authorization": False,
-        "modules": ["account", "market", "partner", *(["trade"] if trade_enabled else [])],
+        "modules": (
+            ["market"]
+            if expected_profile["runtime_profile"] == PUBLIC_RUNTIME_PROFILE
+            else ["account", "market", "partner", *(["trade"] if trade_enabled else [])]
+        ),
         "tool_set_digest": _canonical_digest(names),
         "schema_digest": _canonical_digest(schemas),
     }
@@ -468,7 +711,7 @@ def _validate_static_manifest(
         "status": "CANDIDATE_NEEDS_RELEASE_OWNER",
         "versions": candidate["versions"],
         "package_version": candidate["package_version"],
-        "composition_kind": LOCAL_RUNTIME_PROFILE,
+        "composition_kind": expected_profile["runtime_profile"],
         "tools": names,
         **computed,
         "boundary_contract_digest": candidate["boundary_contract_digest"],
@@ -608,7 +851,7 @@ def _validate_request_description(
     private_request = name.startswith(("account_", "partner_", "trade_"))
     auth_headers = {
         "access-key": "***",
-        "access-passphrase": "***",
+        "access-passphrase": "[REDACTED]" if name.startswith("account_") else "***",
         "access-timestamp": "<generated-at-send>",
         "access-sign": "***",
     }
@@ -680,6 +923,7 @@ def describe_local_mcp_request(
         or timeout_seconds <= 0
     ):
         raise ValueError("trade_enabled and timeout_seconds are invalid.")
+    _require_origin_only_routes(effective_spot_base_url, effective_futures_base_url)
     try:
         mapping = (mapping_loader or _load_default_mapping)()
         candidate, expected = _select_verified_candidate(
@@ -741,6 +985,119 @@ def describe_local_mcp_request(
         "is_error": False,
         "transport_meta": None,
     }
+
+
+def _local_archive_candidate(
+    prepared: Mapping[str, Any], evidence: Mapping[str, Any],
+) -> dict[str, str] | None:
+    observation = evidence.get("observation")
+    arguments = prepared.get("canonical_arguments")
+    if (
+        evidence.get("kind") != "query"
+        or evidence.get("strategy") != "query_exact_identity"
+        or evidence.get("read_tool") != "account_get_orders"
+        or evidence.get("matched") is not True
+        or evidence.get("search_complete") is not True
+        or evidence.get("error_code") != "identity_ambiguous"
+        or not isinstance(observation, dict)
+        or not isinstance(arguments, dict)
+    ):
+        return None
+    if any(observation.get(key) != arguments.get(key) for key in (
+        "market", "trading_mode", "symbol", "client_order_id",
+    )):
+        return None
+    candidate = {key: observation.get(key) for key in ("order_id", "client_order_id", "symbol", "status")}
+    if not all(isinstance(value, str) and value for value in candidate.values()):
+        return None
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", candidate["order_id"]) or candidate["status"] not in {
+        "ACTIVE", "NEW", "OPEN", "PARTIALLY_FILLED", "FILLED", "CANCELED", "CANCELLED", "EXPIRED",
+    }:
+        return None
+    return candidate
+
+
+def _usable_archive_query(
+    prepared: Mapping[str, Any], template: Any, evidence: Any,
+) -> bool:
+    bound_fields = ("strategy", "read_tool", "completeness", "identity")
+    if (
+        not isinstance(template, dict) or not isinstance(evidence, dict)
+        or set(evidence) != {*bound_fields, "kind", "matched", "search_complete", "observation", "error_code"}
+        or evidence["kind"] != "query"
+        or template.get("strategy") not in ("query_exact_identity", "query_state")
+        or any(evidence[field] != template.get(field) for field in bound_fields)
+        or evidence["search_complete"] is not True
+        or type(evidence["matched"]) is not bool
+        or evidence["error_code"] not in (None, "identity_not_found", "identity_ambiguous", "state_mismatch")
+    ):
+        return False
+    observation = evidence["observation"]
+    if observation is None:
+        return not evidence["matched"] and evidence["error_code"] in ("identity_not_found", "identity_ambiguous")
+    return (
+        isinstance(observation, dict)
+        and observation.get("market") == prepared.get("market")
+        and observation.get("trading_mode") == prepared.get("trading_mode")
+        and set(observation) <= {
+            "market", "trading_mode", "symbol", "order_id", "client_order_id", "client_algo_id", "position_id",
+            "scope", "order_kind", "status", "margin_mode", "position_side", "plan_type", "quantity_mode",
+            "enabled", "amount", "trigger_price", "target",
+        }
+        and evidence["error_code"] != "identity_not_found"
+    )
+
+
+def _local_archive_evidence(
+    prepared: Mapping[str, Any], *, status: str, evidence: Mapping[str, Any],
+) -> dict[str, str] | None:
+    template = prepared.get("reconciliation_template")
+    if not isinstance(template, dict):
+        return None
+    kind = evidence.get("kind")
+    if kind == "manual" and status == "MANUAL_REVIEW_REQUIRED":
+        fields = ("reason", "selector", "identity", "completeness")
+        if (
+            template.get("strategy") != "manual_review"
+            or set(evidence) != {*fields, "kind"}
+            or any(evidence[field] != template.get(field) for field in fields)
+            or evidence["completeness"] != "unprovable"
+            or evidence["reason"] not in (
+                "dynamic_execution_set", "concurrent_delta_causality", "missing_unique_operation_identity",
+                "partial_unknown_items", "post_send_state_ambiguous",
+            )
+            or not isinstance(evidence["selector"], dict)
+            or not isinstance(evidence["identity"], dict)
+        ):
+            return None
+    elif kind == "query" and status == "UNRESOLVED":
+        if not _usable_archive_query(prepared, template, evidence):
+            return None
+    elif kind == "per_item" and status == "UNRESOLVED":
+        expected_items = template.get("items")
+        items = evidence.get("items")
+        if (
+            template.get("strategy") != "per_item"
+            or set(evidence) != {"kind", "completeness", "items"}
+            or evidence["completeness"] != "partial"
+            or not isinstance(items, list) or not isinstance(expected_items, list)
+            or not items or len(items) != len(expected_items)
+        ):
+            return None
+        for item, expected in zip(items, expected_items):
+            if (
+                not isinstance(item, dict) or not isinstance(expected, dict)
+                or set(item) != {"index", "identity", "query"}
+                or type(item["index"]) is not int or item["index"] != expected.get("index")
+                or item["identity"] != expected.get("identity")
+                or not _usable_archive_query(prepared, expected.get("reconciliation"), item["query"])
+            ):
+                return None
+    else:
+        return None
+    # MCP validates and normalizes the evidence. Its result digest includes the read time;
+    # this local digest only tracks changes to the evidence itself.
+    return {"kind": kind, "digest": _canonical_digest(evidence)}
 
 
 class VaultSecretProvider:
@@ -852,7 +1209,7 @@ class VaultSecretProvider:
             api_passphrase=values[2],
             permissions=verified_permissions,
             fingerprint=fingerprint,
-            valid_until=None,
+            valid_until=getattr(binding, "valid_until", None),
         )
 
 
@@ -903,6 +1260,7 @@ class LocalMcpGateway:
             or timeout_seconds <= 0
         ):
             raise ValueError("Gateway trade mode and timeout are invalid.")
+        _require_origin_only_routes(effective_spot_base_url, effective_futures_base_url)
         if trade_enabled and profile_id is None:
             raise McpGatewayError(
                 "profile_required",
@@ -914,6 +1272,12 @@ class LocalMcpGateway:
                 self._mapping,
                 trade_enabled=trade_enabled,
             )
+            if profile_id is None and _has_public_composition(candidate):
+                candidate, expected = _select_verified_candidate(
+                    self._mapping,
+                    trade_enabled=False,
+                    runtime_profile=PUBLIC_RUNTIME_PROFILE,
+                )
             boundary = (boundary_contract_loader or _load_default_boundary_contract)()
             host_capabilities, upstream_evidence = _select_boundary_contract(
                 boundary,
@@ -953,7 +1317,9 @@ class LocalMcpGateway:
                 raise McpGatewayError("profile_required", "A saved profile is required for private MCP tools.") from exc
             if _profile_id_from_value(profile) != profile_id:
                 raise McpGatewayError("profile_required", "A saved profile is required for private MCP tools.")
+            _require_demo_profile_origin(profile, effective_futures_base_url)
 
+        self._profile_loader = active_profile_loader
         self.profile_id = profile_id
         self.trade_enabled = trade_enabled
         self.effective_spot_base_url = effective_spot_base_url
@@ -1023,7 +1389,10 @@ class LocalMcpGateway:
         if grant_consumer is not None:
             service_arguments["grant_consumer"] = grant_consumer
         try:
-            self._service = runtime.build_local_user_service(**service_arguments)
+            if expected["runtime_profile"] == PUBLIC_RUNTIME_PROFILE:
+                self._service = runtime.build_default_service(settings=settings)
+            else:
+                self._service = runtime.build_local_user_service(**service_arguments)
         except Exception as exc:
             raise McpGatewayError(
                 "mcp_runtime_incompatible", "The WEEX MCP Local runtime could not be constructed."
@@ -1171,6 +1540,7 @@ class LocalMcpGateway:
         execution_grant: Any,
         request_id: str,
         previous_reconciliation: str | None = None,
+        credential_valid_until: int | None = None,
     ) -> Any:
         provider = (
             self._previous_reconciliation_providers.get(previous_reconciliation)
@@ -1180,8 +1550,20 @@ class LocalMcpGateway:
             raise McpGatewayError("profile_required", "A saved profile is required for private MCP tools.")
         if previous_reconciliation is not None and execution_grant is not None:
             raise McpGatewayError("invalid_arguments", "Previous mutation reconciliation cannot use an execution grant.")
+        try:
+            profile = self._profile_loader(self.profile_id)
+        except Exception as exc:
+            raise McpGatewayError("profile_required", "A saved profile is required for private MCP tools.") from exc
+        if _profile_id_from_value(profile) != self.profile_id:
+            raise McpGatewayError("profile_required", "A saved profile is required for private MCP tools.")
+        _require_demo_profile_origin(profile, self.effective_futures_base_url)
         self._require_current_binding_key()
-        fingerprint = provider._current_credential_fingerprint()
+        try:
+            fingerprint = provider._current_credential_fingerprint()
+        except self._runtime.SecretProviderError:
+            raise McpGatewayError(
+                "credential_resolution_failed", "Saved profile credentials could not be loaded from the Application Vault."
+            ) from None
         route_fingerprint = _canonical_digest(
             {"spot": self.effective_spot_base_url, "futures": self.effective_futures_base_url}
         )
@@ -1209,7 +1591,7 @@ class LocalMcpGateway:
                 credential_fingerprint=fingerprint,
                 host_policy_capabilities=host_capabilities,
                 upstream_permission_evidence=upstream_evidence,
-                valid_until=None,
+                valid_until=execution_grant.expires_at if execution_grant is not None else credential_valid_until,
             ),
             execution_grant=execution_grant,
             correlation=self._runtime.CorrelationContext(request_id=request_id, session_id=self._session_id),
@@ -1250,7 +1632,7 @@ class LocalMcpGateway:
             "expected_version": expected_version,
             "package_ok": package_ok,
             "manifest_ok": manifest_ok,
-            "runtime_profile": LOCAL_RUNTIME_PROFILE,
+            "runtime_profile": self._expected_manifest["runtime_profile"],
             "trade_enabled": self.trade_enabled,
             "manifest_version": self._expected_candidate["manifest_version"],
             "tool_contract_version": self._expected_candidate["tool_contract_version"],
@@ -1264,9 +1646,90 @@ class LocalMcpGateway:
             "action_required": action_required,
         }
 
-    def prepare_mutation(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    def current_credential_fingerprint(self) -> str:
+        """Read the same credential identity used by a PreparedMutation, without an exchange request."""
+        context = self._context(execution_grant=None, request_id=self._next_id("authorize"))
+        return context.credential_binding.credential_fingerprint
+
+    def bind_read_account(self, expected: str | None) -> str:
+        if self.trade_enabled:
+            raise McpGatewayError("invalid_arguments", "An account binding is only supported on a read Gateway.")
+        context = self._context(execution_grant=None, request_id=self._next_id("bind-account"))
+        receipt = local_account_binding_digest(
+            profile_id=context.account_binding.profile_id,
+            route_fingerprint=context.account_binding.route_fingerprint,
+            credential_fingerprint=context.credential_binding.credential_fingerprint,
+        )
+        pinned = getattr(self, "_bound_read_account", None)
+        if (expected is not None and expected != receipt) or (pinned is not None and pinned != receipt):
+            raise McpGatewayError("reconciliation_binding_mismatch", "The current local account binding does not match.")
+        self._bound_read_account = receipt
+        return receipt
+
+    def _require_official_demo_operation(
+        self, name: str, arguments: Mapping[str, Any], *, prove_route: bool = False,
+    ) -> None:
+        if name.startswith("market_"):
+            return
+        if (
+            uses_futures_production_hostname(self.effective_futures_base_url)
+            and arguments.get("market") in ("futures", "contract")
+            and arguments.get("trading_mode") == "demo"
+        ):
+            raise McpGatewayError(
+                "legacy_demo_route_removed",
+                "The old production simulation endpoints were retired. Use a saved profile bound to https://api-sim.weex.com.",
+            )
+        if self.effective_futures_base_url not in FUTURES_DEMO_API_ORIGINS:
+            return
+        path = _OFFICIAL_DEMO_TOOL_PATHS.get(name)
+        if (
+            path is None
+            or arguments.get("market") not in ("futures", "contract")
+            or arguments.get("trading_mode") != "demo"
+            or (name == "account_get_orders" and arguments.get("status") != "history")
+        ):
+            raise McpGatewayError(
+                "demo_route_operation_unsupported",
+                "This saved profile supports only the enabled futures demo operations.",
+            )
+        if not prove_route:
+            return
+        wrapped = describe_local_mcp_request(
+            name=name,
+            arguments=arguments,
+            effective_spot_base_url=self.effective_spot_base_url,
+            effective_futures_base_url=self.effective_futures_base_url,
+            trade_enabled=self.trade_enabled,
+            timeout_seconds=self.timeout_seconds,
+            request_locale=self._service_settings["request_locale"],
+        )
+        request = wrapped["structured_content"]["result"]["request"]
+        expected_method = "POST" if name == "trade_place_order" else "GET"
+        if request["method"] != expected_method or urlsplit(request["url"]).path != path:
+            raise McpGatewayError(
+                "demo_route_contract_mismatch",
+                "The installed MCP does not prove the standard futures demo route. No request was sent.",
+            )
+
+    def prepare_mutation(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        expected_account_binding: str | None = None,
+        monitor_deadline_ms: int | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(name, str) or not name or not isinstance(arguments, Mapping):
             raise McpGatewayError("invalid_arguments", "A typed mutation tool and arguments are required.")
+        if monitor_deadline_ms is not None and (
+            type(monitor_deadline_ms) is not int
+            or monitor_deadline_ms <= 0
+            or _safe_digest(expected_account_binding) is None
+            or arguments.get("market") != "futures"
+            or name not in {"trade_place_order", "trade_close_positions"}
+        ):
+            raise McpGatewayError("invalid_arguments", "A monitor deadline requires a bound futures order or close.")
         unsafe = _CALLER_FORBIDDEN_ARGUMENTS.intersection(arguments)
         if unsafe:
             raise McpGatewayError(
@@ -1276,8 +1739,17 @@ class LocalMcpGateway:
         tool = tools.get(name)
         if tool is None or self._tool_module(tool) != "trade":
             raise McpGatewayError("unsupported_tool", "The typed mutation tool is not in the verified Local catalog.")
+        self._require_official_demo_operation(name, arguments, prove_route=True)
         request_id = self._next_id("prepare")
-        context = self._context(execution_grant=None, request_id=request_id)
+        context = self._context(
+            execution_grant=None, request_id=request_id, credential_valid_until=monitor_deadline_ms,
+        )
+        if expected_account_binding is not None and expected_account_binding != local_account_binding_digest(
+            profile_id=context.account_binding.profile_id,
+            route_fingerprint=context.account_binding.route_fingerprint,
+            credential_fingerprint=context.credential_binding.credential_fingerprint,
+        ):
+            raise McpGatewayError("reconciliation_binding_mismatch", "The pinned account changed before mutation preparation.")
         try:
             prepared = self._service.prepare_mutation(
                 tool_name=name,
@@ -1296,6 +1768,10 @@ class LocalMcpGateway:
             or _safe_digest(payload.get("execution_binding_digest")) is None
         ):
             raise McpGatewayError("mcp_protocol_error", "WEEX MCP returned an invalid prepared mutation.")
+        if monitor_deadline_ms is not None:
+            expires_at = payload.get("expires_at")
+            if type(expires_at) is not int or not 0 < expires_at <= monitor_deadline_ms:
+                raise McpGatewayError("mcp_protocol_error", "WEEX MCP did not bind the prepared mutation to the monitor deadline.")
         return _copy_json_object(payload)
 
     def build_execution_grant(
@@ -1358,6 +1834,7 @@ class LocalMcpGateway:
                 "invalid_arguments",
                 "The prepared mutation is expired at the requested issue time.",
             )
+        self._require_official_demo_operation(tool_name, prepared_mutation)
         context = self._context(
             execution_grant=None,
             request_id=self._next_id("grant"),
@@ -1499,12 +1976,13 @@ class LocalMcpGateway:
         tool = self._fresh_preflight().get(tool_name)
         if tool is None or self._tool_module(tool) != "trade":
             raise McpGatewayError("unsupported_tool", "The prepared mutation tool is not in the verified Local Trade catalog.")
+        self._require_official_demo_operation(tool_name, prepared_mutation)
         context = self._context(
             execution_grant=None,
             request_id=self._next_id("reconcile"),
             previous_reconciliation=previous_reconciliation,
         )
-        if previous_reconciliation is not None and (
+        if (previous_reconciliation is not None or tool_name != "trade_place_order") and (
             prepared_mutation.get("route_fingerprint") != context.account_binding.route_fingerprint
             or prepared_mutation.get("credential_fingerprint") != context.credential_binding.credential_fingerprint
         ):
@@ -1546,11 +2024,39 @@ class LocalMcpGateway:
             or reconciled["result"] != ("ACCEPTED" if status == "RESOLVED_ACCEPTED" else None)
         ):
             raise McpGatewayError("mcp_protocol_error", "WEEX MCP returned an invalid reconciliation result.")
-        return {
+        projected = {
             "status": status,
             "observed_at": now_ms,
             "evidence_digest": reconciled["evidence_digest"],
         }
+        if tool_name == "trade_place_order" and status == "UNRESOLVED":
+            candidate = _local_archive_candidate(prepared_mutation, reconciled["evidence"])
+            if candidate is not None:
+                projected["archive_candidate"] = candidate
+        elif tool_name != "trade_place_order":
+            evidence = _local_archive_evidence(prepared_mutation, status=status, evidence=reconciled["evidence"])
+            if evidence is not None:
+                projected["archive_evidence"] = evidence
+        return projected
+
+    def _account_reconciliation_context(
+        self, *, binding: Mapping[str, str], context: Any, request_id: str,
+    ) -> tuple[Any, str | None]:
+        if (
+            isinstance(binding, Mapping)
+            and set(binding) == {"route_fingerprint", "credential_fingerprint"}
+            and binding["route_fingerprint"] == context.account_binding.route_fingerprint
+        ):
+            expected = binding["credential_fingerprint"]
+            if expected == context.credential_binding.credential_fingerprint:
+                return context, None
+            for digest in self._previous_reconciliation_providers:
+                previous = self._context(execution_grant=None, request_id=request_id, previous_reconciliation=digest)
+                if expected == previous.credential_binding.credential_fingerprint:
+                    return previous, digest
+        raise McpGatewayError(
+            "reconciliation_binding_mismatch", "The saved order no longer matches the current account binding.",
+        )
 
     def call_typed_tool(
         self,
@@ -1558,6 +2064,7 @@ class LocalMcpGateway:
         arguments: Mapping[str, Any],
         *,
         execution_grant: Any = None,
+        reconciliation_binding: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(name, str) or not name or not isinstance(arguments, Mapping):
             raise McpGatewayError("invalid_arguments", "A typed MCP tool and arguments are required.")
@@ -1577,10 +2084,31 @@ class LocalMcpGateway:
                 )
         elif execution_grant is not None:
             raise McpGatewayError("invalid_arguments", "Execution grants are valid only for Direct mutation tools.")
+        if reconciliation_binding is not None and module != "account":
+            raise McpGatewayError("invalid_arguments", "An original account binding is valid only for account reads.")
+        self._require_official_demo_operation(name, arguments, prove_route=True)
         call_id = self._next_id("call")
         context = self._context(execution_grant=execution_grant, request_id=call_id) if module != "market" else None
+        previous_reconciliation = None
+        if reconciliation_binding is not None:
+            context, previous_reconciliation = self._account_reconciliation_context(
+                binding=reconciliation_binding, context=context, request_id=call_id,
+            )
+        pinned_account = getattr(self, "_bound_read_account", None)
+        if module in {"account", "partner"} and pinned_account is not None and pinned_account != local_account_binding_digest(
+            profile_id=context.account_binding.profile_id,
+            route_fingerprint=context.account_binding.route_fingerprint,
+            credential_fingerprint=context.credential_binding.credential_fingerprint,
+        ):
+            raise McpGatewayError("reconciliation_binding_mismatch", "The pinned account changed before the private read.")
         try:
-            response = self._service.handle_jsonrpc(
+            service = self._service
+            if previous_reconciliation is not None:
+                service = self._runtime.build_local_user_service(
+                    settings=self._runtime.Settings(trade_enabled=False, **self._service_settings),
+                    secret_provider=self._previous_reconciliation_providers[previous_reconciliation],
+                )
+            response = service.handle_jsonrpc(
                 {
                     "jsonrpc": "2.0",
                     "id": call_id,
@@ -1727,7 +2255,7 @@ def probe_local_mcp_runtime(
     except McpGatewayError as exc:
         action = (
             "install_verified_mcp_candidate"
-            if exc.code in {"mcp_package_missing", "mcp_version_mismatch"}
+            if exc.code in {"mcp_package_missing", "mcp_version_mismatch", "mcp_artifact_mismatch"}
             else "repair_mcp_runtime"
         )
         return _probe_status(
@@ -1763,10 +2291,18 @@ def probe_local_mcp_runtime(
             runtime_action_required=[],
             action_required="repair_mcp_runtime",
         )
-    probe_profile = profile_id or ("mcp-runtime-probe" if trade_enabled else None)
+    requires_configured_shape = _has_public_composition(candidate)
+    probe_profile = profile_id or (
+        "mcp-runtime-probe" if trade_enabled or requires_configured_shape else None
+    )
     probe_key = "mcp-runtime-probe-binding-key-00000000000000000000000000000000"
     probe_status = {"present": True, "valid": True, "length": len(probe_key), "fp_sha256": _key_fingerprint(probe_key)}
     try:
+        grant_consumer = None
+        if requires_configured_shape and trade_enabled:
+            from weex_order_intent_state import FileManualIntentStore
+
+            grant_consumer = FileManualIntentStore()
         gateway = LocalMcpGateway(
             profile_id=probe_profile,
             effective_spot_base_url=DEFAULT_SPOT_BASE_URL,
@@ -1782,8 +2318,15 @@ def probe_local_mcp_runtime(
             ),
             binding_key_loader=lambda: probe_key,
             binding_key_status_loader=lambda: dict(probe_status),
+            grant_consumer=grant_consumer,
         )
-        return gateway.runtime_status()
+        status = gateway.runtime_status()
+        if requires_configured_shape:
+            # This probe proves only the catalog; the Host checks its actual Vault.
+            status["private_read_ready"] = False
+            status["mutation_ready"] = False
+            status["catalog_only"] = True
+        return status
     except McpGatewayError as exc:
         if exc.code == "mcp_contract_mismatch":
             action = "repair_mcp_contract"
@@ -1816,5 +2359,6 @@ __all__ = [
     "McpGatewayError",
     "VaultSecretProvider",
     "describe_local_mcp_request",
+    "load_persisted_grant_models",
     "probe_local_mcp_runtime",
 ]

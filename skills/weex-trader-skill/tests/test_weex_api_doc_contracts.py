@@ -351,7 +351,7 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(payload["mapping_version"], "trader-mcp-capability-v2")
 
         candidate = payload["verified_mcp_candidate"]
-        source_commit = "968f72b8ad6ad8fc5edaeba07e216e2d4a31a96b"
+        source_commit = "fc07f2a3714e07208bdfe574bdd7fb7d1eca3f75"
         self.assertEqual(
             {
                 key: candidate[key]
@@ -366,7 +366,7 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
             },
             {
                 "official_repository": "https://github.com/weex-labs/weex-mcp",
-                "package_version": "0.3.4",
+                "package_version": "0.3.21",
                 "tool_contract_version": "2",
                 "manifest_version": 2,
                 "source_commit": source_commit,
@@ -377,8 +377,8 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(
             candidate["distribution_sha256"],
             {
-                "wheel": "3632bbe2a10ba636f3655d7b4382039b5530af90f9e19ba2eb5dd3283ea927c9",
-                "sdist": "d015ececacf5c86ed51461d41c997a86799145d89bdb3dec92e90be065bed3de",
+                "wheel": "b3d61fa594b0a578d6955eb031262d8e28a6d08324be2922bbd902b43e0a3889",
+                "sdist": "1c6fb27e45cbff06cb80e08548f934641f96660752d52e6762b7a4ce63f82edb",
             },
         )
         for digest in candidate["distribution_sha256"].values():
@@ -387,7 +387,7 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(
             candidate["versions"],
             {
-                "package": "0.3.4",
+                "package": "0.3.21",
                 "tool_contract": "2",
                 "manifest": "2",
                 "output": "1",
@@ -409,17 +409,17 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
                 )
             },
             {
-                "boundary_contract_digest": "sha256:15a8e64916a3227b32c431afae9b6b9de55ca350cf2291c6722f33694b828e38",
+                "boundary_contract_digest": "sha256:393fe37f8f4922e2be7961bae7b68811ebd693d55d9ba41e69f543cf41a4071f",
                 "direct_tools_digest": "sha256:3a1bb1e3e1e042dbe1c63195608a490c48b7958a8590b99fdd0df5a7b6160f7a",
                 "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
-                "inventory_digest": "sha256:95737d9647cdecd8eae2d67a9fbb823cc9b56753522459fa55603cfea73fddc1",
-                "matrix_digest": "sha256:e22f0bf10bdea948a2ae98cd9fab3dc6b0d09880fb3ca197af9dc7191d29e4e7",
+                "inventory_digest": "sha256:f1a5ce38131aceac8492a364a8d5154e18188c63ebbc8ffe00fdb20bbebf7877",
+                "matrix_digest": "sha256:dd4b579a7309561b431bac5b9ee96a904d3908ab79c51ea7117f4bf0d434c91b",
             },
         )
         self.assertEqual(
             candidate["source_catalog_digests"],
             {
-                "contract": "sha256:7bb353ef83f9fcdf6edcc9e25078b1fad1896e1c207bc60bf86935cec52a732e",
+                "contract": "sha256:2c462bfb7694dc252e7c90c676701dc0482de9724aca378fca4f662e8065aa93",
                 "partner": "sha256:7b8d50443adbf5992587f827d0f99515810b3ef4a6d829cf4e1b81021c321082",
                 "spot": "sha256:e6835a8bdd983115c68e8a8afddf8e99461f7eb33a29bd15bd0a72e7712c516f",
             },
@@ -429,16 +429,16 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
             ("local_user", False): {
                 "tool_count": 31,
                 "tool_set_digest": "sha256:5243852221e5444f54531937befec646116795794cf6875ba3166cddd5b424e6",
-                "schema_digest": "sha256:81082c1c674b395dc9f75aac88a45e3fc254ca7f067e36dcd88dea0db8ed1879",
-                "manifest_digest": "sha256:989a1fd6ddf536e70e489baa73d6265786c82dfcb8d705117bee0fe482c9a494",
-                "boundary_static_manifest_digest": "sha256:972132d87cd33918ca539e92190b6722c0d60eaabb2cef056dae196c604da790",
+                "schema_digest": "sha256:98ce9589e75bef95006754175b3a702f3c8bc3d6dbf1b9f3b6c222ff3254ad05",
+                "manifest_digest": "sha256:901ebc19c9cf0ba7475296554590f81d250ad3d06f55f239d05309dd114b80d8",
+                "boundary_static_manifest_digest": "sha256:eb5816bffc42137f71b84e24f867e5364e4e3dc273d6ba0f9f2a96bb5495e8e9",
             },
             ("local_user", True): {
                 "tool_count": 45,
                 "tool_set_digest": "sha256:246242baa02e371244c55fa3bb94747f2df3222d189796b29a1ec0280c4f2b59",
-                "schema_digest": "sha256:d37b4f7c217dfe9539f231f881d4d448c4f83c811e8d5a643fbf68d43f2ccb80",
-                "manifest_digest": "sha256:e77d8667b207e1471d6c6cd91dbd618acccc57e3ce8a34f5f522e8ed7c35db51",
-                "boundary_static_manifest_digest": "sha256:4aa9a1e11737e48921c484d45a574c1e19ad0af1612cea35dcd87df18e9cdbef",
+                "schema_digest": "sha256:9f9bebcb4da1ae212624628bc3fe0598fec5d1249727381093d72d038d4618ae",
+                "manifest_digest": "sha256:d4ded65b2748010f66d40958c5a47d66499ec4895c51e9acd62e9f8dc4dcf5ac",
+                "boundary_static_manifest_digest": "sha256:bfe314097de482c1bf1b7bcb8f69fb81d86f162b0e27a2c1af17722d0a050d65",
             },
         }
         profiles = candidate["compatibility_profiles"]
@@ -494,7 +494,7 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
                     allow_nan=False,
                 ).encode("utf-8")
             ).hexdigest(),
-            "58263d19781b12a6920fd6d34d37bf1a956ba752c197d5721f0aea89a168bbda",
+            "3343fdac5d5149619740dc5f8657bb52f4ec1e665e61f2c9d4dc48bd760d6cbb",
         )
 
         pending = [

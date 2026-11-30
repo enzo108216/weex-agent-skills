@@ -32,13 +32,13 @@
     "transaction.place_pending_order",
     "transaction.place_tp_sl_order"
   ],
-  "boundary_contract_digest": "sha256:15a8e64916a3227b32c431afae9b6b9de55ca350cf2291c6722f33694b828e38",
+  "boundary_contract_digest": "sha256:393fe37f8f4922e2be7961bae7b68811ebd693d55d9ba41e69f543cf41a4071f",
   "candidate_versions": {
     "grant": "2",
     "intent": "2",
     "manifest": "2",
     "output": "1",
-    "package": "0.3.4",
+    "package": "0.3.21",
     "prepare": "1",
     "request_description": "2",
     "status": "CANDIDATE_NEEDS_RELEASE_OWNER",
@@ -152,6 +152,8 @@
       "/transport_meta/http_status"
     ],
     "account.get_commission_rate": [
+      "/structured_content/data/commission_rate/apiMakerCommissionRate",
+      "/structured_content/data/commission_rate/apiTakerCommissionRate",
       "/structured_content/data/commission_rate/makerCommissionRate",
       "/structured_content/data/commission_rate/symbol",
       "/structured_content/data/commission_rate/takerCommissionRate",
@@ -1741,20 +1743,20 @@
       "/transport_meta/http_status"
     ]
   },
-  "capability_output_paths_digest": "sha256:3d86cb518a230515fbf9beea231ddc0db8a889e3541e9128b9a8f67342f774f0",
+  "capability_output_paths_digest": "sha256:60b7838bad498bd8c45f1d4c966837c076a9b587e1b5f3a1c283d748fb7f2fe4",
   "compatibility": {
     "direct_contract_digest": "sha256:3a1bb1e3e1e042dbe1c63195608a490c48b7958a8590b99fdd0df5a7b6160f7a",
-    "field_decisions": 2448,
-    "inventory_digest": "sha256:95737d9647cdecd8eae2d67a9fbb823cc9b56753522459fa55603cfea73fddc1",
+    "field_decisions": 2450,
+    "inventory_digest": "sha256:f1a5ce38131aceac8492a364a8d5154e18188c63ebbc8ffe00fdb20bbebf7877",
     "inventory_path": "references/mcp-compat-field-inventory-v1.json",
     "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
-    "matrix_digest": "sha256:e22f0bf10bdea948a2ae98cd9fab3dc6b0d09880fb3ca197af9dc7191d29e4e7",
+    "matrix_digest": "sha256:dd4b579a7309561b431bac5b9ee96a904d3908ab79c51ea7117f4bf0d434c91b",
     "matrix_path": "references/mcp-compat-field-source-matrix-v1.json",
     "removed_breaking": 0,
     "source_catalog_digests": {
-      "contract": "sha256:7bb353ef83f9fcdf6edcc9e25078b1fad1896e1c207bc60bf86935cec52a732e",
-      "partner": "sha256:7b8d50443adbf5992587f827d0f99515810b3ef4a6d829cf4e1b81021c321082",
-      "spot": "sha256:e6835a8bdd983115c68e8a8afddf8e99461f7eb33a29bd15bd0a72e7712c516f"
+      "contract": "sha256:2c462bfb7694dc252e7c90c676701dc0482de9724aca378fca4f662e8065aa93",
+      "spot": "sha256:e6835a8bdd983115c68e8a8afddf8e99461f7eb33a29bd15bd0a72e7712c516f",
+      "partner": "sha256:7b8d50443adbf5992587f827d0f99515810b3ef4a6d829cf4e1b81021c321082"
     },
     "source_evidence_digests": {
       "gateway": "sha256:7e3823d2071fb95004f7c8a1dc54c4e85adbc77a5d10cb114abcb37560d221d1",
@@ -15498,6 +15500,7 @@
     }
   ],
   "direct_tools_digest": "sha256:3a1bb1e3e1e042dbe1c63195608a490c48b7958a8590b99fdd0df5a7b6160f7a",
+  "experimental_status": "LOCAL_VALIDATION_ONLY",
   "forbidden_public_arguments": [
     "credential",
     "permissions",
@@ -15780,7 +15783,7 @@
   "legacy_write_mapping_digest": "sha256:9699ae17fb0409d4e2a8581ea60583c729a767d0374c6c05ae901bdf6e8f5631",
   "manual_intent_contract": {
     "path": "references/manual-mutation-intent-v2.json",
-    "schema_digest": "sha256:ef5fd583400c324a202d5630ace2832e8f5af4494fe293fc6162f10b07f4456d",
+    "schema_digest": "sha256:ec550919f42ba031cf33a1521b3d82b50449ffda2cf1e8421e32ccab92ab7547",
     "schema_version": 2
   },
   "mcp_host_private_api": {

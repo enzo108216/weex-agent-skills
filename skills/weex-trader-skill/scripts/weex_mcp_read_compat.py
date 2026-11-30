@@ -19,7 +19,13 @@ from weex_mcp_gateway import (
     McpGatewayError,
     describe_local_mcp_request,
 )
-from weex_url_policy import BaseUrlPolicyError, validate_weex_base_url
+from weex_url_policy import (
+    BaseUrlPolicyError,
+    FUTURES_DEMO_API_ORIGINS,
+    resolve_futures_demo_base_url,
+    validate_futures_demo_base_url,
+    validate_weex_base_url,
+)
 
 
 MAPPING_PATH = Path(__file__).resolve().parent.parent / "references" / "mcp-capability-mapping.json"
@@ -28,6 +34,12 @@ DEFAULT_TIMEOUT_SECONDS = 15.0
 DEFAULT_LOCALE = "en-US"
 _PRODUCTS = frozenset({"contract", "spot"})
 _LEGACY_CONTAINERS = frozenset({"array", "object", "conditional_object_or_array"})
+_OFFICIAL_FUTURES_DEMO_PATHS = {
+    "sim.account.get_account_balance": "/capi/v3/account/balance",
+    "sim.account.get_all_positions": "/capi/v3/account/position/allPosition",
+    "sim.transaction.get_order_history": "/capi/v3/order/history",
+    "sim.transaction.place_order": "/capi/v3/order",
+}
 
 
 class McpReadCompatibilityError(RuntimeError):
@@ -96,6 +108,7 @@ def resolve_local_mcp_read_settings(
     explicit_futures_base_url: str | None = None,
     explicit_timeout: float | None = None,
     active_product: str | None = None,
+    trading_mode: str = "live",
     environ: Mapping[str, str] | None = None,
 ) -> LocalMcpReadSettings:
     """Resolve the legacy CLI/profile/environment/default precedence once."""
@@ -134,6 +147,14 @@ def resolve_local_mcp_read_settings(
         or DEFAULT_FUTURES_BASE_URL
     )
     try:
+        if trading_mode == "demo" and active_product != "spot":
+            saved_demo = resolve_futures_demo_base_url(profile)
+            futures_value = (
+                validate_futures_demo_base_url(explicit_futures_base_url)
+                if explicit_futures_base_url else saved_demo
+            )
+            if profile is not None and futures_value != saved_demo:
+                raise SystemExit("demo_profile_origin_mismatch: Use the futures demo origin configured for the saved profile.")
         spot_base_url = validate_weex_base_url(spot_value, label="spot base URL")
         futures_base_url = validate_weex_base_url(futures_value, label="contract base URL")
     except BaseUrlPolicyError as exc:
@@ -193,7 +214,7 @@ class McpReadFacade:
         self.settings = settings
         self._gateway_factory = gateway_factory
         self._request_describer = request_describer
-        self._gateway: Any | None = None
+        self._gateways: dict[str | None, Any] = {}
         try:
             mapping = mapping_loader()
         except McpReadCompatibilityError:
@@ -205,17 +226,17 @@ class McpReadFacade:
             ) from exc
         self._operations = _build_read_operations(mapping)
 
-    def _get_gateway(self) -> Any:
-        if self._gateway is None:
-            self._gateway = self._gateway_factory(
-                profile_id=self.settings.profile_id,
+    def _get_gateway(self, *, profile_id: str | None) -> Any:
+        if profile_id not in self._gateways:
+            self._gateways[profile_id] = self._gateway_factory(
+                profile_id=profile_id,
                 effective_spot_base_url=self.settings.spot_base_url,
                 effective_futures_base_url=self.settings.futures_base_url,
                 trade_enabled=False,
                 timeout_seconds=self.settings.timeout_seconds,
                 request_locale=self.settings.locale,
             )
-        return self._gateway
+        return self._gateways[profile_id]
 
     def execute(
         self,
@@ -224,6 +245,7 @@ class McpReadFacade:
         endpoint: Any,
         query: Mapping[str, Any],
         body: Mapping[str, Any],
+        reconciliation_binding: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         if product not in _PRODUCTS:
             raise McpReadCompatibilityError(
@@ -244,10 +266,16 @@ class McpReadFacade:
             )
         _validate_endpoint_contract(endpoint, operation)
         arguments = _map_arguments(operation, query=dict(query), body=dict(body))
+        if product == "contract" and effective_futures_path(
+            legacy_key, operation["path"], self.settings.futures_base_url,
+        ) != operation["path"]:
+            self.describe(product=product, endpoint=endpoint, query=query, body=body)
+        profile_id = None if operation["auth"] == "NONE" else self.settings.profile_id
         try:
-            wrapped = self._get_gateway().call_typed_tool(
+            wrapped = self._get_gateway(profile_id=profile_id).call_typed_tool(
                 str(operation["target"]["tool"]),
                 arguments,
+                **({"reconciliation_binding": reconciliation_binding} if reconciliation_binding is not None else {}),
             )
         except McpGatewayError as exc:
             return {
@@ -358,6 +386,12 @@ def _unwrap_request_description(value: Any) -> dict[str, Any] | None:
     return dict(request)
 
 
+def effective_futures_path(key: str, legacy_path: str, origin: str) -> str:
+    if origin.rstrip("/") in FUTURES_DEMO_API_ORIGINS:
+        return _OFFICIAL_FUTURES_DEMO_PATHS.get(key, legacy_path)
+    return legacy_path
+
+
 def _request_description_contract_error(
     operation: Mapping[str, Any],
     description: Any,
@@ -384,7 +418,10 @@ def _request_description_contract_error(
     )
     if (
         f"{parsed.scheme}://{parsed.netloc}" != expected_origin
-        or parsed.path != operation.get("path")
+        or parsed.path != (
+            effective_futures_path(operation["legacy_key"], operation["path"], futures_base_url)
+            if operation.get("product") == "contract" else operation.get("path")
+        )
         or parsed.username is not None
         or parsed.password is not None
         or parsed.fragment
@@ -433,6 +470,7 @@ def _build_read_operations(mapping: Any) -> dict[tuple[str, str], dict[str, Any]
         response = raw.get("response")
         if (
             raw.get("request_transport") not in {"query", "body"}
+            or raw.get("auth") not in ("NONE", "USER_DATA")
             or not isinstance(fields, list)
             or not all(isinstance(field, str) and field for field in fields)
             or not isinstance(decisions, dict)
@@ -509,6 +547,20 @@ def _map_arguments(
                 "mapping_invalid",
                 "The Trader MCP field mapping conflicts with fixed arguments.",
             )
+        if operation["product"] == "spot" and source == target == "symbols" and isinstance(value, str):
+            value = value.strip()
+            if value.startswith("["):
+                try:
+                    symbols = json.loads(value)
+                except json.JSONDecodeError as exc:
+                    raise McpReadCompatibilityError("invalid_arguments", "symbols must contain a valid JSON array.") from exc
+                if not isinstance(symbols, list) or not symbols or any(
+                    not isinstance(symbol, str) or not symbol.strip() for symbol in symbols
+                ):
+                    raise McpReadCompatibilityError("invalid_arguments", "symbols must contain nonempty symbol strings.")
+                value = [symbol.strip() for symbol in symbols]
+            else:
+                value = [symbol.strip() for symbol in value.split(",")]
         arguments[target] = _encode_legacy_value(value)
     return arguments
 
@@ -716,7 +768,13 @@ def _project_typed_account_data(
             return None
         return {
             field: commission_rate[field]
-            for field in ("symbol", "makerCommissionRate", "takerCommissionRate")
+            for field in (
+                "symbol",
+                "makerCommissionRate",
+                "takerCommissionRate",
+                "apiMakerCommissionRate",
+                "apiTakerCommissionRate",
+            )
             if field in commission_rate
         }
 

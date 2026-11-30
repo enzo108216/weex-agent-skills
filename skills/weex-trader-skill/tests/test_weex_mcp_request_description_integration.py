@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import importlib.util
+import io
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 from urllib.parse import urlsplit
 
 
@@ -117,6 +124,23 @@ LEGACY_ARGUMENTS = {
 
 
 class McpRequestDescriptionIntegrationTests(unittest.TestCase):
+    def test_spot_history_order_id_reaches_the_wire_without_a_symbol(self) -> None:
+        from weex_mcp_read_compat import McpReadFacade, LocalMcpReadSettings
+        from weex_spot_api import ENDPOINTS
+
+        if importlib.util.find_spec("weex_mcp") is None:
+            self.skipTest("verified weex-mcp package is not installed")
+        facade = McpReadFacade(settings=LocalMcpReadSettings(
+            profile_id=None, spot_base_url="https://api-spot.weex.com",
+            futures_base_url="https://api-contract.weex.com", timeout_seconds=3, locale="en-US",
+        ))
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected HTTP request")):
+            description = facade.describe(
+                product="spot", endpoint=ENDPOINTS["spot.order.history_orders"],
+                query={"orderId": "123", "limit": 200}, body={},
+            )
+        self.assertEqual(description["query"], {"orderId": "123", "limit": "200"})
+
     def test_spot_bill_request_mapping_preserves_time_bound_fields(self) -> None:
         from weex_mcp_read_compat import _map_arguments
 
@@ -137,7 +161,239 @@ class McpRequestDescriptionIntegrationTests(unittest.TestCase):
             },
         )
 
+    def test_account_descriptions_use_the_pinned_wheel_through_trader(self) -> None:
+        import weex_contract_api as contract
+        import weex_mcp_read_compat as read
+        import weex_spot_api as spot
+
+        if importlib.util.find_spec("weex_mcp") is None:
+            self.skipTest("verified weex-mcp package is not installed")
+        facade = read.McpReadFacade(settings=read.LocalMcpReadSettings(
+            profile_id=None, spot_base_url="https://api-spot.weex.com",
+            futures_base_url="https://api-contract.weex.com", timeout_seconds=3, locale="en-US",
+        ))
+        for product, endpoint, query, path in (
+            ("contract", contract.ENDPOINTS["sim.account.get_account_balance"], {}, "/capi/v3/sim/balance"),
+            ("contract", contract.ENDPOINTS["sim.account.get_all_positions"], {}, "/capi/v3/sim/position/allPosition"),
+            ("contract", contract.ENDPOINTS["sim.transaction.get_order_history"], {"page": 0, "limit": 5}, "/capi/v3/sim/order/history"),
+            ("contract", contract.ENDPOINTS["account.get_account_balance"], {}, "/capi/v3/account/balance"),
+            ("spot", spot.ENDPOINTS["spot.account.get_account_balance"], {}, "/api/v3/account"),
+        ):
+            with self.subTest(endpoint=endpoint.key):
+                description = facade.describe(product=product, endpoint=endpoint, query=query, body={})
+                self.assertEqual(urlsplit(description["url"]).path, path)
+                headers = {name.lower(): item for name, item in description["headers"].items()}
+                self.assertEqual(headers["access-passphrase"], "[REDACTED]")
+                self.assertEqual(headers["access-key"], "***")
+                self.assertEqual(headers["access-sign"], "***")
+                self.assertEqual(headers["access-timestamp"], "<generated-at-send>")
+
+    def test_standard_demo_domains_describe_the_existing_four_routes(self) -> None:
+        import weex_contract_api as contract
+        import weex_mcp_read_compat as read
+        import weex_mcp_trade_compat as trade
+
+        if importlib.util.find_spec("weex_mcp") is None:
+            self.skipTest("verified weex-mcp package is not installed")
+        for origin in ("https://api-sim.weex.com", "https://stg-api-sim.weex.tech"):
+            with self.subTest(origin=origin), mock.patch(
+                "urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected HTTP request"),
+            ):
+                facade = read.McpReadFacade(settings=read.LocalMcpReadSettings(
+                    profile_id=None, spot_base_url="https://api-spot.weex.com",
+                    futures_base_url=origin, timeout_seconds=3, locale="en-US",
+                ))
+                for key, query, path in (
+                    ("sim.account.get_account_balance", {}, "/capi/v3/account/balance"),
+                    ("sim.account.get_all_positions", {}, "/capi/v3/account/position/allPosition"),
+                    ("sim.transaction.get_order_history", {"symbol": "ENSUSDT", "limit": 20}, "/capi/v3/order/history"),
+                ):
+                    description = facade.describe(product="contract", endpoint=contract.ENDPOINTS[key], query=query, body={})
+                    self.assertEqual(description["method"], "GET")
+                    self.assertEqual(description["url"].split("?")[0], origin + path)
+                    if "symbol" in query:
+                        self.assertEqual(description["query"]["symbol"], "ENSUSDT")
+                orders = trade.McpTradeFacade(settings=trade.LocalMcpTradeSettings(
+                    profile_id="offline", spot_base_url="https://api-spot.weex.com",
+                    futures_base_url=origin, timeout_seconds=3, locale="en-US",
+                ))
+                key = "sim.transaction.place_order"
+                description = orders.describe(product="contract", endpoint=contract.ENDPOINTS[key], query={},
+                                              body={**LEGACY_ARGUMENTS[key], "symbol": "ENSUSDT"})
+                self.assertEqual((description["method"], description["url"]), ("POST", origin + "/capi/v3/order"))
+                self.assertEqual(description["body"]["symbol"], "ENSUSDT")
+
+    def test_contract_cli_demo_dry_run_uses_the_independent_profile_address(self) -> None:
+        import weex_contract_api as contract
+
+        if importlib.util.find_spec("weex_mcp") is None:
+            self.skipTest("verified weex-mcp package is not installed")
+        profile = SimpleNamespace(
+            profile_id="offline", name="offline", contract_base_url="https://api-contract.weex.com",
+            demo_base_url="https://stg-api-sim.weex.tech",
+        )
+        argv = ["weex_contract_api.py", "--profile", "offline", "call", "--dry-run", "--trading-mode", "demo",
+                "--endpoint", "sim.account.get_account_balance"]
+        out = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(contract, "ensure_private_runtime_ready"),
+            mock.patch.object(contract, "resolve_runtime_profile", return_value=profile),
+            mock.patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected HTTP request")),
+            contextlib.redirect_stdout(out),
+        ):
+            self.assertEqual(contract.main(), 0)
+        self.assertEqual(json.loads(out.getvalue())["url"], "https://stg-api-sim.weex.tech/capi/v3/account/balance")
+
+    def test_demo_setting_does_not_replace_saved_live_or_spot_route(self) -> None:
+        from weex_mcp_read_compat import resolve_local_mcp_read_settings
+        from weex_mcp_trade_compat import resolve_local_mcp_trade_settings
+
+        live = "https://stg-api-contract.weex.tech"
+        spot = "https://stg-spotpro-openapi.weex.tech"
+        demo = "https://stg-api-sim.weex.tech"
+        profile = SimpleNamespace(profile_id="offline", contract_base_url=live, spot_base_url=spot, demo_base_url=demo)
+        env = {"WEEX_CONTRACT_API_BASE": "https://env.weex.tech"}
+        self.assertEqual(resolve_local_mcp_read_settings(profile=profile, active_product="spot", environ=env).spot_base_url, spot)
+        self.assertEqual(resolve_local_mcp_trade_settings(profile=profile, active_product="contract", environ=env).futures_base_url, live)
+        read_demo = resolve_local_mcp_read_settings(profile=profile, active_product="contract", trading_mode="demo", environ=env)
+        trade_demo = resolve_local_mcp_trade_settings(profile=profile, active_product="contract", trading_mode="demo", environ=env)
+        self.assertEqual((read_demo.futures_base_url, trade_demo.futures_base_url), (demo, demo))
+        with self.assertRaisesRegex(SystemExit, "demo_profile_origin_mismatch"):
+            resolve_local_mcp_read_settings(
+                profile=profile, active_product="contract", trading_mode="demo",
+                explicit_futures_base_url="https://api-sim.weex.com", environ=env,
+            )
+
+    def test_demo_address_default_and_legacy_stg_remain_distinct(self) -> None:
+        from weex_mcp_read_compat import resolve_local_mcp_read_settings
+
+        cases = (
+            ("", "", "https://api-sim.weex.com"),
+            ("https://stg-api-contract.weex.tech", None, "https://api-sim.weex.com"),
+            ("https://stg-api-sim.weex.tech", None, "https://stg-api-sim.weex.tech"),
+            ("https://stg-api-sim.weex.tech", "", "https://api-sim.weex.com"),
+        )
+        for saved_contract, configured_demo, expected in cases:
+            with self.subTest(saved_contract=saved_contract, configured_demo=configured_demo):
+                profile = SimpleNamespace(profile_id="offline", contract_base_url=saved_contract, demo_base_url=configured_demo)
+                result = resolve_local_mcp_read_settings(
+                    profile=profile, active_product="contract", trading_mode="demo",
+                    environ={"WEEX_CONTRACT_API_BASE": "https://api-contract.weex.com"},
+                )
+                self.assertEqual(result.futures_base_url, expected)
+
+    def test_gateway_does_not_load_credentials_after_demo_origin_changes(self) -> None:
+        from weex_mcp_gateway import LocalMcpGateway, McpGatewayError
+
+        if importlib.util.find_spec("weex_mcp") is None:
+            self.skipTest("verified weex-mcp package is not installed")
+        stage = "https://stg-api-sim.weex.tech"
+        live = "https://api-contract.weex.com"
+        profile = {"profile_id": "offline-demo", "contract_base_url": live, "demo_base_url": stage}
+        key = "offline-test-local-binding-key-for-demo-route"
+        status = {"present": True, "valid": True, "length": len(key),
+                  "fp_sha256": hashlib.sha256(key.encode()).hexdigest()[:16]}
+        loads = mock.Mock(side_effect=AssertionError("wrong route must not load credentials"))
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected HTTP request")):
+            gateway = LocalMcpGateway(
+                profile_id="offline-demo", effective_spot_base_url="https://api-spot.weex.com",
+                effective_futures_base_url=stage, trade_enabled=False, timeout_seconds=3,
+                profile_loader=lambda _: profile, credential_loader=loads,
+                binding_key_loader=lambda: key, binding_key_status_loader=lambda: status,
+            )
+            profile["demo_base_url"] = ""
+            with self.assertRaises(McpGatewayError) as changed:
+                gateway.call_typed_tool("account_get_balance", {"market": "futures", "trading_mode": "demo"})
+            self.assertEqual(changed.exception.code, "demo_profile_origin_mismatch")
+        loads.assert_not_called()
+
+    def test_demo_cannot_use_the_retired_production_route_or_cross_profile_origins(self) -> None:
+        from weex_mcp_gateway import LocalMcpGateway, McpGatewayError
+
+        if importlib.util.find_spec("weex_mcp") is None:
+            self.skipTest("verified weex-mcp package is not installed")
+        live = "https://api-contract.weex.com"
+        stage = "https://stg-api-sim.weex.tech"
+        key = "offline-test-local-binding-key-for-demo-route"
+        status = {"present": True, "valid": True, "length": len(key),
+                  "fp_sha256": hashlib.sha256(key.encode()).hexdigest()[:16]}
+        loads = mock.Mock(side_effect=AssertionError("out-of-scope routes must not load credentials"))
+
+        def make(saved, effective):
+            return LocalMcpGateway(
+                profile_id="offline-demo", effective_spot_base_url="https://api-spot.weex.com",
+                effective_futures_base_url=effective, trade_enabled=True, timeout_seconds=3,
+                profile_loader=lambda id_: {"profile_id": id_, "contract_base_url": saved},
+                credential_loader=loads, binding_key_loader=lambda: key, binding_key_status_loader=lambda: status,
+            )
+
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected HTTP request")):
+            with self.assertRaises(McpGatewayError) as error:
+                make(live, stage)
+            self.assertEqual(error.exception.code, "demo_profile_origin_mismatch")
+            for retired in (live, live + "."):
+                with self.subTest(retired=retired):
+                    gateway = make(retired, retired)
+                    with self.assertRaises(McpGatewayError) as error:
+                        gateway.call_typed_tool("account_get_balance", {"market": "futures", "trading_mode": "demo"})
+                    self.assertEqual(error.exception.code, "legacy_demo_route_removed")
+            gateway = make(stage, stage)
+            with self.assertRaises(McpGatewayError) as error:
+                gateway.call_typed_tool("account_get_balance", {"market": "futures", "trading_mode": "live"})
+            self.assertEqual(error.exception.code, "demo_route_operation_unsupported")
+            with self.assertRaises(McpGatewayError) as error:
+                gateway.prepare_mutation("trade_cancel_order", {"market": "futures", "trading_mode": "demo", "order_id": "1"})
+            self.assertEqual(error.exception.code, "demo_route_operation_unsupported")
+        loads.assert_not_called()
+
+    def test_pinned_local_catalog_ignores_ambient_broker_serve_profile(self) -> None:
+        from weex_mcp_gateway import LocalMcpGateway, McpGatewayError
+
+        if importlib.util.find_spec("weex_mcp") is None:
+            self.skipTest("verified weex-mcp package is not installed")
+        binding_key = "offline-test-local-binding-key-for-catalog"
+        binding_status = {
+            "present": True, "valid": True, "length": len(binding_key),
+            "fp_sha256": hashlib.sha256(binding_key.encode()).hexdigest()[:16],
+        }
+        credential_loader = mock.Mock(side_effect=AssertionError("catalog checks must not read credentials"))
+        broker_tools = {
+            "broker_oauth_generate_authorization_url",
+            "broker_oauth_exchange_code_for_api_key",
+        }
+        with (
+            mock.patch.dict(os.environ, {"WEEX_MCP_PROFILE": "broker_server"}),
+            mock.patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected HTTP request")),
+        ):
+            for trade_enabled, expected_count in ((False, 31), (True, 45)):
+                with self.subTest(trade_enabled=trade_enabled):
+                    gateway = LocalMcpGateway(
+                        profile_id="offline-catalog-profile",
+                        effective_spot_base_url="https://api-spot.weex.com",
+                        effective_futures_base_url="https://api-contract.weex.com",
+                        trade_enabled=trade_enabled, timeout_seconds=3,
+                        profile_loader=lambda profile_id: {"profile_id": profile_id},
+                        credential_loader=credential_loader,
+                        binding_key_loader=lambda: binding_key,
+                        binding_key_status_loader=lambda: binding_status,
+                    )
+                    tools = gateway._fresh_preflight()
+                    self.assertEqual(len(tools), expected_count)
+                    self.assertTrue(broker_tools.isdisjoint(tools))
+                    for name in broker_tools:
+                        with self.assertRaises(McpGatewayError) as error:
+                            gateway.call_typed_tool(name, {})
+                        self.assertEqual(error.exception.code, "unsupported_tool")
+        credential_loader.assert_not_called()
+
     def test_all_51_reads_and_21_writes_match_mcp_routes(self) -> None:
+        from weex_mcp_gateway import _require_runtime_package
+
+        mapping = json.loads(MAPPING_PATH.read_text(encoding="utf-8"))
+        if importlib.util.find_spec("weex_mcp") is None:
+            self.skipTest("verified weex-mcp package is not installed")
+        _require_runtime_package(mapping["verified_mcp_candidate"]["package_version"])
         try:
             from weex_mcp import __version__
             from weex_mcp.local import describe_request
@@ -150,7 +406,6 @@ class McpRequestDescriptionIntegrationTests(unittest.TestCase):
         import weex_mcp_read_compat as read_compat
         import weex_mcp_trade_compat as trade_compat
 
-        mapping = json.loads(MAPPING_PATH.read_text(encoding="utf-8"))
         boundary = json.loads(BOUNDARY_PATH.read_text(encoding="utf-8"))
         self.assertEqual(
             __version__,

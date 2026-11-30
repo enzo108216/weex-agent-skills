@@ -1255,6 +1255,22 @@
         {
           "derivation_rule": "allowlisted_domain_projection_v1",
           "evidence": "reviewed API field catalog and target per-tool output contract",
+          "legacy_path": "/data/apiMakerCommissionRate",
+          "scenario": "success",
+          "source": "typed_result",
+          "source_path": "/structured_content/data/commission_rate/apiMakerCommissionRate"
+        },
+        {
+          "derivation_rule": "allowlisted_domain_projection_v1",
+          "evidence": "reviewed API field catalog and target per-tool output contract",
+          "legacy_path": "/data/apiTakerCommissionRate",
+          "scenario": "success",
+          "source": "typed_result",
+          "source_path": "/structured_content/data/commission_rate/apiTakerCommissionRate"
+        },
+        {
+          "derivation_rule": "allowlisted_domain_projection_v1",
+          "evidence": "reviewed API field catalog and target per-tool output contract",
           "legacy_path": "/data/makerCommissionRate",
           "scenario": "success",
           "source": "typed_result",
@@ -21131,9 +21147,9 @@
   },
   "expected_inventory": "references/mcp-compat-field-inventory-v1.json",
   "field_path_contract": "rfc6901-pattern-v1",
-  "inventory_digest": "sha256:95737d9647cdecd8eae2d67a9fbb823cc9b56753522459fa55603cfea73fddc1",
+  "inventory_digest": "sha256:f1a5ce38131aceac8492a364a8d5154e18188c63ebbc8ffe00fdb20bbebf7877",
   "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
-  "matrix_digest": "sha256:e22f0bf10bdea948a2ae98cd9fab3dc6b0d09880fb3ca197af9dc7191d29e4e7",
+  "matrix_digest": "sha256:dd4b579a7309561b431bac5b9ee96a904d3908ab79c51ea7117f4bf0d434c91b",
   "review_status": "REVIEWED",
   "schema_version": 2,
   "source_mapping": "skills/weex-trader-skill/references/mcp-capability-mapping.json",

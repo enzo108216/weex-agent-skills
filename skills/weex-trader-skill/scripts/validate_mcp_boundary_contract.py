@@ -677,7 +677,12 @@ def validate_manual_intent_contract(
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "package": {"const": "0.3.4"},
+            "package": {
+                "enum": [
+                    boundary_contract["candidate_versions"]["package"],
+                    "0.3.20", "0.3.19", "0.3.17", "0.3.15", "0.3.14", "0.3.13", "0.3.12", "0.3.11", "0.3.8", "0.3.6", "0.3.4", "0.3.3", "0.3.2", "0.3.1",
+                ],
+            },
             "tool_contract": {"const": "2"},
             "prepare": {"const": "1"},
             "intent": {"const": "2"},
@@ -984,6 +989,8 @@ def validate_manual_intent_contract(
         "RESOLVED_NOT_SENT",
     ]:
         raise ValueError("manual intent resolved review policy mismatch")
+    if single_slot.get("manual_archive_policy") != "replace_only_after_durable_bound_unresolved_archive":
+        raise ValueError("manual intent unresolved archive slot policy mismatch")
     if single_slot.get("replaceable_states") != [
         "NOT_SENT_TERMINAL",
         "DEFINITIVE_REJECTION",
@@ -1000,11 +1007,12 @@ def validate_manual_intent_contract(
         "contract_versions.boundary_contract_digest equals the boundary contract selected by the Gateway for this intent.",
         "CONFIRMED intent and ISSUED grant are written in one file-lock transaction.",
         "Skill code issues grants but never calls claim, finalize, or recover.",
-        "reconcile accepts only intent_id and consumes the stored reconciliation template.",
+        "Regular reconciliation consumes the stored intent and template; explicit local archival separately confirms a bound review digest without changing the exchange outcome.",
         "Skill persists the evidence_digest returned by MCP ReconciliationResult byte-for-byte and never computes or replaces it.",
         "legacy previews are never converted into v2 grants.",
         "The legacy migration envelope stores only source metadata and reconciliation evidence; it never fabricates PreparedMutation, grant, binding, argument, digest, or request identity fields.",
         "PreparedMutation expires_at is Unix milliseconds and is never multiplied by 1000.",
+        "Recognized previous package records may be read and archived but cannot execute under the current pin.",
     ]:
         raise ValueError("manual intent binding invariants are missing")
     audit = manual_intent.get("$defs", {}).get("terminal_audit_record")
@@ -1041,6 +1049,68 @@ def validate_manual_intent_contract(
         != ["RESOLVED_ACCEPTED", "RESOLVED_REJECTED", "RESOLVED_NOT_SENT"]
     ):
         raise ValueError("manual intent terminal audit state binding mismatch")
+    archive = manual_intent["$defs"].get("manual_archive_audit_record")
+    if not isinstance(archive, dict):
+        raise ValueError("manual intent unresolved archive audit schema is missing")
+    properties = archive.get("properties", {})
+    if (
+        archive.get("additionalProperties") is not False
+        or archive.get("x-record-digest") != digest_contract
+        or set(archive.get("required", [])) != {"audit_version", "archived_at", "intent", "manual_archive", "record_digest"}
+        or properties.get("audit_version") != {"const": 2}
+        or properties.get("manual_archive", {}).get("additionalProperties") is not False
+    ):
+        raise ValueError("manual intent unresolved archive audit record is invalid")
+    archive_scope = properties.get("intent", {}).get("allOf", [])
+    if len(archive_scope) != 2 or archive_scope[0] != {"$ref": "#"} or archive_scope[1].get("properties") != {
+        "state": {"const": "REVIEW_REQUIRED"},
+        "tool_name": {"const": "trade_place_order"},
+        "legacy": {"type": "null"},
+        "reconciliation": {"properties": {"status": {"const": "UNRESOLVED"}}, "required": ["status"]},
+    }:
+        raise ValueError("manual intent unresolved archive evidence binding mismatch")
+    candidate = properties["manual_archive"].get("properties", {}).get("candidate", {})
+    if candidate.get("additionalProperties") is not False or set(candidate.get("required", [])) != {
+        "order_id", "client_order_id", "symbol", "status",
+    }:
+        raise ValueError("manual intent unresolved archive candidate fields mismatch")
+    reviewed = manual_intent["$defs"].get("reviewed_mutation_archive_audit_record")
+    if not isinstance(reviewed, dict):
+        raise ValueError("reviewed mutation archive audit schema is missing")
+    reviewed_props = reviewed.get("properties", {})
+    reviewed_archive = reviewed_props.get("manual_archive", {})
+    proof = reviewed_archive.get("properties", {}).get("evidence", {})
+    scope = reviewed_props.get("intent", {}).get("allOf", [])
+    if (
+        reviewed.get("additionalProperties") is not False
+        or reviewed.get("x-record-digest") != digest_contract
+        or set(reviewed.get("required", [])) != set(archive["required"])
+        or set(reviewed_props) != set(properties)
+        or reviewed_props.get("audit_version") != {"const": 3}
+        or reviewed_archive.get("additionalProperties") is not False
+        or set(reviewed_archive.get("required", [])) != {"archive_digest", "evidence"}
+        or set(reviewed_archive.get("properties", {})) != {"archive_digest", "evidence"}
+        or proof != {
+            "type": "object", "additionalProperties": False, "required": ["kind", "digest"],
+            "properties": {
+                "kind": {"enum": ["manual", "query", "per_item"]},
+                "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            },
+        }
+        or len(scope) != 2
+        or scope[0] != {"$ref": "#"}
+        or scope[1].get("properties") != {
+            "state": {"const": "REVIEW_REQUIRED"},
+            "tool_name": {"not": {"const": "trade_place_order"}},
+            "legacy": {"type": "null"},
+            "reconciliation": {
+                "properties": {"status": {"enum": ["UNRESOLVED", "MANUAL_REVIEW_REQUIRED"]}},
+                "required": ["status"],
+            },
+        }
+        or single_slot.get("unclaimed_discard_policy") != "matching_unclaimed_preview_without_grant_only"
+    ):
+        raise ValueError("reviewed mutation archive audit evidence binding mismatch")
     return stored_digest
 
 
@@ -1302,7 +1372,13 @@ def validate_v2_revision(
     if contract.get("schema_version") != 2:
         raise ValueError("boundary v2 schema version mismatch")
     expected_versions = dict(contract_v1.get("candidate_versions", {}))
-    expected_versions.update({"package": "0.3.4", "grant": "2"})
+    local_status = contract.get("experimental_status")
+    if local_status not in (None, "LOCAL_VALIDATION_ONLY"):
+        raise ValueError("boundary v2 experimental status mismatch")
+    expected_versions.update({
+        "package": "0.3.21" if local_status == "LOCAL_VALIDATION_ONLY" else "0.3.4",
+        "grant": "2",
+    })
     if contract.get("candidate_versions") != expected_versions:
         raise ValueError("boundary v2 candidate versions mismatch")
     if contract.get("source_baselines") != {
@@ -1918,8 +1994,8 @@ def validate_documents(
             paths.add(source_path)
         output_paths[legacy_key] = sorted(paths)
 
-    if field_decisions != 2448:
-        raise ValueError(f"expected 2448 field decisions, got {field_decisions}")
+    if field_decisions != 2450:
+        raise ValueError(f"expected 2450 field decisions, got {field_decisions}")
     if removed_breaking != 0:
         raise ValueError("reviewed candidate must not contain removed_breaking")
     if replacements != 151:
@@ -1967,7 +2043,7 @@ def validate_documents(
         "source_catalog_digests": inventory["source_catalog_digests"],
         "source_evidence_digests": inventory["source_evidence_digests"],
         "direct_contract_digest": matrix["direct_contract_digest"],
-        "field_decisions": 2448,
+        "field_decisions": 2450,
         "removed_breaking": 0,
     }
     for key, expected in expected_bindings.items():

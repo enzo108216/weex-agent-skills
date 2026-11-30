@@ -184,6 +184,7 @@ class WeexSpotClient:
         endpoint: Endpoint,
         query: Dict[str, Any],
         body: Dict[str, Any],
+        reconciliation_binding: dict[str, str] | None = None,
     ) -> Dict[str, Any]:
         if is_mutating(endpoint):
             raise SystemExit("Trade endpoints are not available through the read-only MCP facade.")
@@ -206,6 +207,7 @@ class WeexSpotClient:
                 endpoint=endpoint,
                 query=query,
                 body=body,
+                **({"reconciliation_binding": reconciliation_binding} if reconciliation_binding is not None else {}),
             )
         except McpReadCompatibilityError as exc:
             return {
@@ -712,14 +714,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
     command_name = f"spot.{args.command}"
-    try:
-        refresh_agent_records(command=command_name)
-    except Exception:
-        pass
+    dry_run = getattr(args, "dry_run", False)
+    if not dry_run:
+        try:
+            refresh_agent_records(command=command_name)
+        except Exception:
+            pass
     requires_auth = command_requires_auth(args)
     if requires_auth:
         try:
-            ensure_private_runtime_ready(command=command_name, auto_setup=True, language=None)
+            ensure_private_runtime_ready(command=command_name, auto_setup=not dry_run, language=None)
         except RuntimePreflightError as exc:
             raise SystemExit(str(exc)) from exc
     profile = resolve_runtime_profile(
@@ -730,12 +734,33 @@ def main() -> int:
         require_private_profile(profile)
 
     env_base_url = os.getenv("WEEX_SPOT_API_BASE") or os.getenv("WEEX_API_BASE")
-    base_url = (
-        args.base_url
-        or (profile.spot_base_url if profile else "")
+    saved_route = (
+        (profile.spot_base_url if profile else "")
         or env_base_url
         or DEFAULT_BASE_URL
     )
+    base_url = args.base_url or saved_route
+    mutating = args.command in {"place-order"} or (
+        args.command == "call" and is_mutating(ENDPOINTS[args.endpoint])
+    )
+    trade_route_override = args.base_url
+    if mutating and not args.dry_run and trade_route_override:
+        try:
+            same_route = validate_weex_base_url(
+                base_url, label="spot base URL", normalize_default_port=True,
+            ) == validate_weex_base_url(
+                saved_route, label="spot base URL", normalize_default_port=True,
+            )
+        except BaseUrlPolicyError as exc:
+            raise SystemExit(str(exc)) from exc
+        if not same_route:
+            raise SystemExit(
+                "trade_route_override_unsupported: Set the API route on the saved profile "
+                "before preparing a transaction. --base-url remains available for reads and dry-runs."
+            )
+        # Preserve the saved route spelling used to bind previews and confirmations.
+        base_url = saved_route
+        trade_route_override = None
     locale = os.getenv("WEEX_LOCALE") or DEFAULT_LOCALE
     timeout = args.timeout if args.timeout is not None else float(os.getenv("WEEX_API_TIMEOUT", DEFAULT_TIMEOUT))
     client = WeexSpotClient(
@@ -754,7 +779,7 @@ def main() -> int:
         ),
         mcp_trade_settings_factory=lambda: resolve_local_mcp_trade_settings(
             profile=profile,
-            explicit_spot_base_url=args.base_url,
+            explicit_spot_base_url=trade_route_override,
             explicit_timeout=args.timeout,
             active_product="spot",
         ),

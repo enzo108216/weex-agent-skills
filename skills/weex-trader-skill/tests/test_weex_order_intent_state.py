@@ -177,13 +177,13 @@ def profile_binding() -> dict[str, object]:
 
 def contract_versions() -> dict[str, str]:
     return {
-        "package": "0.3.4",
+        "package": "0.3.21",
         "tool_contract": "2",
         "prepare": "1",
         "intent": "2",
         "grant": "2",
         "boundary_contract_digest": (
-            "sha256:15a8e64916a3227b32c431afae9b6b9de55ca350cf2291c6722f33694b828e38"
+            "sha256:393fe37f8f4922e2be7961bae7b68811ebd693d55d9ba41e69f543cf41a4071f"
         ),
     }
 
@@ -224,6 +224,12 @@ class ManualIntentStateTests(unittest.TestCase):
         )
         self.environment.start()
         self.addCleanup(self.environment.stop)
+
+    def test_persisted_model_decoder_rejects_a_wrong_mcp_distribution(self) -> None:
+        with mock.patch("importlib.metadata.distribution", return_value=SimpleNamespace(version="9.9.9")):
+            with self.assertRaises(intent_state.IntentStateError) as error:
+                intent_state._default_runtime_models()
+        self.assertEqual(error.exception.code, "mcp_runtime_unavailable")
 
     def build_intent(
         self,
@@ -431,7 +437,7 @@ class ManualIntentStateTests(unittest.TestCase):
         with mock.patch.object(intent_state, "_INTENT_CONTRACT_VERSIONS", historical):
             self.assertEqual(intent_state.load_manual_intent(now_ms=300), old_intents["UNCLAIMED"])
 
-        next_pin = {**historical, "package": "0.3.4", "boundary_contract_digest": "sha256:" + "8" * 64}
+        next_pin = {**historical, "package": "0.3.8", "boundary_contract_digest": "sha256:" + "8" * 64}
         with mock.patch.object(intent_state, "_INTENT_CONTRACT_VERSIONS", next_pin):
             for original, expected in (
                 ("UNCLAIMED", "LEGACY_INVALIDATED"), ("CONFIRMED", "NOT_SENT_TERMINAL"),
@@ -469,6 +475,55 @@ class ManualIntentStateTests(unittest.TestCase):
             with self.assertRaises(intent_state.IntentStateError):
                 intent_state.load_manual_intent(now_ms=600)
 
+    def test_038_intent_stays_read_only_and_archivable_under_the_next_pin(self) -> None:
+        self._assert_intent_stays_read_only_and_archivable(
+            "0.3.8", "sha256:1c17878863b52b5485486af96a6d15f47e10e93d1ffdfab7941598833412ca5d",
+        )
+
+    def test_0311_intent_stays_read_only_and_archivable_under_the_next_pin(self) -> None:
+        self._assert_intent_stays_read_only_and_archivable(
+            "0.3.11", "sha256:f2a767da4decb98f99766c55302ea2b6f35fe1c65efd170fc044d8006c9b0038",
+        )
+
+    def test_0312_intent_stays_read_only_and_archivable_under_the_next_pin(self) -> None:
+        self._assert_intent_stays_read_only_and_archivable(
+            "0.3.12", "sha256:4c7c053d1a69eed703cdcc6d8557e697c9ab28ea40c06ac46088c5854a918ba7",
+        )
+
+    def test_0313_intent_stays_read_only_and_archivable_under_the_next_pin(self) -> None:
+        self._assert_intent_stays_read_only_and_archivable(
+            "0.3.13", "sha256:fb84785970590dfd5d0f2bb5dc99dbf8f2de5f14a72afd94abd84d4a5b2ee347",
+        )
+
+    def _assert_intent_stays_read_only_and_archivable(self, package: str, digest: str) -> None:
+        historical = {**contract_versions(), "package": package, "boundary_contract_digest": digest}
+        intent_id = f"unresolved-{package}"
+        old = self.previous_intent("REVIEW_REQUIRED", intent_id=intent_id)
+        old["contract_versions"] = historical
+        old["reconciliation"].update(status="UNRESOLVED", observed_at=400, evidence_digest="sha256:" + "1" * 64)
+        self.write_raw_state(old)
+        next_pin = {**historical, "package": "0.3.14", "boundary_contract_digest": "sha256:" + "2" * 64}
+
+        with mock.patch.object(intent_state, "_INTENT_CONTRACT_VERSIONS", next_pin):
+            current = intent_state.load_manual_intent(now_ms=500)
+            self.assertEqual(current["prepared_mutation"], old["prepared_mutation"])
+            with self.assertRaises(intent_state.IntentStateError):
+                intent_state.execution_grant_for_dispatch(intent_id, runtime_loader=fake_runtime_models, now_ms=500)
+            with self.assertRaises(intent_state.IntentStateError):
+                intent_state.ensure_manual_intent_slot_available(now_ms=500)
+
+            candidate = {"order_id": "123", "client_order_id": "client-1", "symbol": "BTCUSDT", "status": "NEW"}
+            reviewed = intent_state.manual_archive_preview(current, candidate)
+            intent_state.record_manual_archive(
+                intent_id, candidate=candidate, archive_digest=reviewed["archive_digest"],
+                evidence_digest="sha256:" + "3" * 64, observed_at=600,
+            )
+            intent_state.ensure_manual_intent_slot_available(now_ms=601)
+            [archived] = intent_state.load_terminal_audit_records()
+            self.assertEqual(archived["intent"]["contract_versions"], historical)
+            self.assertEqual(archived["intent"]["reconciliation"]["status"], "UNRESOLVED")
+            self.assertEqual(archived["intent"]["grant"]["state"], "REVIEW_REQUIRED")
+
     def test_build_unclaimed_intent_uses_prepared_values_without_scaling_expiry(self) -> None:
         prepared = prepared_mutation(expires_at=12_345)
 
@@ -491,6 +546,50 @@ class ManualIntentStateTests(unittest.TestCase):
         self.assertIsNone(intent["legacy"])
         self.assertNotIn("risk_signature", intent)
         self.assertNotIn("api_secret", json.dumps(intent, sort_keys=True))
+
+    @unittest.skipIf(os.name == "nt", "Unix legacy intent permissions")
+    def test_original_umask_intent_retains_evidence_for_manual_review(self) -> None:
+        original = {
+            "intent_id": "original-intent", "intent_type": "order", "profile_name": "primary",
+            "market": "futures", "trading_mode": "live", "created_at": 100,
+            "expires_at": 400, "ttl_seconds": 300, "order_preview": {"symbol": "BTCUSDT"},
+            "raw_order": {"symbol": "BTCUSDT", "clientOrderId": "original-order"},
+            "analysis_output": {"alerts": []}, "risk_signature": "legacy-signature",
+        }
+        path = intent_state.intent_path()
+        samples = (original, dict(original, intent_type="tp_sl_order", tp_sl_order=original["raw_order"]),
+                   dict(original, mcp_trade_preview={}))
+        for record in samples:
+            with self.subTest(kind=record["intent_type"], preview=record.get("mcp_trade_preview")):
+                self.write_raw_state(record)
+                path.chmod(0o644)
+                migrated = intent_state.load_manual_intent(now_ms=500)
+                self.assertEqual(migrated["state"], "REVIEW_REQUIRED")
+                self.assertEqual(migrated["reconciliation"]["status"], "MANUAL_REVIEW_REQUIRED")
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), record)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                with self.assertRaisesRegex(intent_state.IntentStateError, "still owns the global slot"):
+                    intent_state.ensure_manual_intent_slot_available(now_ms=600)
+                self.assertFalse(intent_state.audit_path().exists())
+
+    @unittest.skipIf(os.name == "nt", "Unix legacy intent permissions")
+    def test_legacy_permission_repair_does_not_open_a_new_intent_or_replace_a_symlink(self) -> None:
+        path = intent_state.intent_path()
+        self.write_raw_state(self.build_intent())
+        path.chmod(0o644)
+        with self.assertRaises(intent_state.IntentStateError) as caught:
+            intent_state.load_manual_intent(now_ms=500)
+        self.assertEqual(caught.exception.code, "intent_state_permissions")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+
+        path.unlink()
+        target = path.with_name("missing")
+        path.symlink_to(target)
+        with self.assertRaises(intent_state.IntentStateError) as caught:
+            intent_state.load_manual_intent(now_ms=500)
+        self.assertEqual(caught.exception.code, "intent_state_permissions")
+        self.assertTrue(path.is_symlink())
+        self.assertFalse(target.exists())
 
     def test_strict_load_migrates_sparse_legacy_and_rejects_corruption(self) -> None:
         path = intent_state.intent_path()
@@ -579,6 +678,140 @@ class ManualIntentStateTests(unittest.TestCase):
         records = intent_state.load_terminal_audit_records()
         self.assertEqual(records[-1]["intent"]["intent_id"], "intent-first")
         self.assertEqual(records[-1]["intent"]["state"], "LEGACY_INVALIDATED")
+
+    def test_discard_preview_requires_exact_unclaimed_and_durable_audit(self) -> None:
+        digest = "sha256:" + "f" * 64
+        intent_state.save_unclaimed_intent(self.build_intent(), now_ms=100)
+        original = intent_state.intent_path().read_bytes()
+        for intent_id, signature in (("stale", digest), ("intent-1", "sha256:" + "0" * 64)):
+            with self.assertRaises(intent_state.IntentStateError):
+                intent_state.discard_manual_preview(
+                    expected_intent_id=intent_id, expected_prepared_artifact_digest=signature, now_ms=200,
+                )
+        with mock.patch.object(
+            intent_state, "_append_terminal_audit_locked",
+            side_effect=intent_state.IntentStateError("intent_audit_unavailable", "audit unavailable"),
+        ):
+            with self.assertRaisesRegex(intent_state.IntentStateError, "audit unavailable"):
+                intent_state.discard_manual_preview(
+                    expected_intent_id="intent-1", expected_prepared_artifact_digest=digest, now_ms=200,
+                )
+        self.assertEqual(intent_state.intent_path().read_bytes(), original)
+        self.assertEqual(intent_state.load_terminal_audit_records(), [])
+
+        discarded = intent_state.discard_manual_preview(
+            expected_intent_id="intent-1", expected_prepared_artifact_digest=digest, now_ms=201,
+        )
+        self.assertEqual(discarded["state"], "LEGACY_INVALIDATED")
+        [audit] = intent_state.load_terminal_audit_records()
+        self.assertEqual(audit["intent"], discarded)
+        intent_state.save_unclaimed_intent(self.build_intent(intent_id="replacement"), now_ms=202)
+        with self.assertRaises(intent_state.IntentStateError):
+            intent_state.discard_manual_preview(
+                expected_intent_id="intent-1", expected_prepared_artifact_digest=digest, now_ms=203,
+            )
+        self.assertEqual(intent_state.load_manual_intent(now_ms=204)["intent_id"], "replacement")
+
+    def test_discard_preview_cannot_release_confirmed_claimed_or_unknown(self) -> None:
+        for state in ("CONFIRMED", "CLAIMED", "REVIEW_REQUIRED"):
+            with self.subTest(state=state):
+                payload = self.previous_intent(state)
+                payload["contract_versions"] = contract_versions()
+                self.write_raw_state(payload)
+                original = intent_state.intent_path().read_bytes()
+                with self.assertRaises(intent_state.IntentStateError):
+                    intent_state.discard_manual_preview(
+                        expected_intent_id="intent-1",
+                        expected_prepared_artifact_digest="sha256:" + "f" * 64,
+                        now_ms=10_001,
+                    )
+                self.assertEqual(intent_state.intent_path().read_bytes(), original)
+                self.assertEqual(intent_state.load_terminal_audit_records(), [])
+
+    def test_discard_preview_cannot_release_an_unsynced_audit_remnant(self) -> None:
+        intent_state.save_unclaimed_intent(self.build_intent(), now_ms=100)
+        with (
+            mock.patch.object(intent_state.os, "fsync", side_effect=OSError("fixture sync failure")),
+            mock.patch.object(intent_state.os, "ftruncate", side_effect=OSError("fixture rollback failure")),
+        ):
+            with self.assertRaises(intent_state.IntentStateError):
+                intent_state.discard_manual_preview(
+                    expected_intent_id="intent-1",
+                    expected_prepared_artifact_digest="sha256:" + "f" * 64,
+                    now_ms=200,
+                )
+            self.assertEqual(intent_state.load_terminal_audit_records()[0]["intent"]["state"], "LEGACY_INVALIDATED")
+            with self.assertRaises(intent_state.IntentStateError):
+                intent_state.ensure_manual_intent_slot_available(now_ms=201)
+        intent_state.ensure_manual_intent_slot_available(now_ms=202)
+
+    def test_expired_confirmed_slot_archives_unclaimed_grant_before_replacement(self) -> None:
+        intent_state.save_unclaimed_intent(self.build_intent(expires_at=250), now_ms=100)
+        intent_state.confirm_and_issue_intent(
+            expected_intent_id="intent-1",
+            expected_prepared_artifact_digest="sha256:" + "f" * 64,
+            execution_grant=execution_grant(expires_at=250),
+            confirmed_at=200,
+        )
+        with self.assertRaisesRegex(intent_state.IntentStateError, "still owns the global slot"):
+            intent_state.ensure_manual_intent_slot_available(now_ms=249)
+
+        intent_state.ensure_manual_intent_slot_available(now_ms=250)
+        intent_state.save_unclaimed_intent(self.build_intent(intent_id="replacement"), now_ms=300)
+        self.assertEqual(intent_state.load_manual_intent(now_ms=300)["intent_id"], "replacement")
+        [archived] = intent_state.load_terminal_audit_records()
+        self.assertEqual(archived["intent"]["intent_id"], "intent-1")
+        self.assertEqual(archived["intent"]["state"], "NOT_SENT_TERMINAL")
+        self.assertEqual(archived["intent"]["grant"]["outcome_digest"], intent_state.NOT_SENT_TERMINAL_OUTCOME_DIGEST)
+        self.assertNotIn("claim_id", archived["intent"]["grant"])
+        with self.assertRaises(intent_state.IntentStateError) as late_dispatch:
+            intent_state.execution_grant_for_dispatch(
+                "intent-1", runtime_loader=fake_runtime_models, now_ms=300,
+            )
+        self.assertEqual(late_dispatch.exception.code, "grant_unavailable")
+
+    def test_terminal_audit_keeps_unicode_separators_inside_an_lf_record(self) -> None:
+        intent = self.build_intent(expires_at=250)
+        display_name = "Example\u2028Profile\u0085Name"
+        intent["profile_binding"]["profile_name"] = display_name
+        intent_state.save_unclaimed_intent(intent, now_ms=100)
+        intent_state.confirm_and_issue_intent(
+            expected_intent_id="intent-1",
+            expected_prepared_artifact_digest="sha256:" + "f" * 64,
+            execution_grant=execution_grant(expires_at=250),
+            confirmed_at=200,
+        )
+
+        intent_state.ensure_manual_intent_slot_available(now_ms=250)
+        [record] = intent_state.load_terminal_audit_records()
+        self.assertEqual(record["intent"]["profile_binding"]["profile_name"], display_name)
+        with intent_state.audit_path().open("ab") as journal:
+            journal.write(b"\n")
+        with self.assertRaises(intent_state.IntentStateError) as corrupt:
+            intent_state.load_terminal_audit_records()
+        self.assertEqual(corrupt.exception.code, "intent_audit_corrupt")
+
+    def test_expired_confirmed_slot_does_not_release_before_audit(self) -> None:
+        intent_state.save_unclaimed_intent(self.build_intent(expires_at=250), now_ms=100)
+        intent_state.confirm_and_issue_intent(
+            expected_intent_id="intent-1",
+            expected_prepared_artifact_digest="sha256:" + "f" * 64,
+            execution_grant=execution_grant(expires_at=250),
+            confirmed_at=200,
+        )
+        original = intent_state.intent_path().read_bytes()
+        replacement = self.build_intent(intent_id="replacement")
+        with mock.patch.object(
+            intent_state, "_append_terminal_audit_locked",
+            side_effect=intent_state.IntentStateError("intent_audit_unavailable", "audit unavailable"),
+        ):
+            with self.assertRaises(intent_state.IntentStateError) as failed:
+                intent_state.save_unclaimed_intent(replacement, now_ms=250)
+        self.assertEqual(failed.exception.code, "intent_audit_unavailable")
+        self.assertEqual(intent_state.intent_path().read_bytes(), original)
+        self.assertEqual(intent_state.load_terminal_audit_records(), [])
+        intent_state.save_unclaimed_intent(replacement, now_ms=251)
+        self.assertEqual(intent_state.load_manual_intent(now_ms=251)["intent_id"], "replacement")
 
     @unittest.skipIf(os.name == "nt", "POSIX owner-only mode and file-lock check")
     def test_dispatch_lock_excludes_another_process_and_releases_on_exit(self) -> None:

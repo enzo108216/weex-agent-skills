@@ -9,17 +9,60 @@
   },
   "verified_mcp_candidate": {
     "official_repository": "https://github.com/weex-labs/weex-mcp",
-    "package_version": "0.3.4",
+    "package_version": "0.3.21",
     "tool_contract_version": "2",
     "manifest_version": 2,
-    "source_commit": "968f72b8ad6ad8fc5edaeba07e216e2d4a31a96b",
+    "source_commit": "fc07f2a3714e07208bdfe574bdd7fb7d1eca3f75",
     "publication_status": "unpublished",
     "distribution_sha256": {
-      "wheel": "3632bbe2a10ba636f3655d7b4382039b5530af90f9e19ba2eb5dd3283ea927c9",
-      "sdist": "d015ececacf5c86ed51461d41c997a86799145d89bdb3dec92e90be065bed3de"
+      "wheel": "b3d61fa594b0a578d6955eb031262d8e28a6d08324be2922bbd902b43e0a3889",
+      "sdist": "1c6fb27e45cbff06cb80e08548f934641f96660752d52e6762b7a4ce63f82edb"
+    },
+    "installed_files_sha256": {
+      "weex_mcp-0.3.21.dist-info/METADATA": "bbe209a822f63106092ce66897dc03294c61590da50c886b329247ed6bcf24a5",
+      "weex_mcp-0.3.21.dist-info/WHEEL": "98e75747d0b7c0c568bfb71263c3d8f970b3a374a6996087bc642be5cb09a1aa",
+      "weex_mcp-0.3.21.dist-info/entry_points.txt": "8ef25d8ec863de94bf6faad751fa91b76b49f21557ef313b4e97e9ad319ad33e",
+      "weex_mcp/__init__.py": "fab23a6f0f8fc27f8ace462ba329ceddb4038172a0d37834259bb48a70b1c56e",
+      "weex_mcp/__main__.py": "a0553febad8d7fbc0045285b4c15b92b9c0fa89470518c9acbb9f1ea5faeb657",
+      "weex_mcp/_version.py": "6c9acc6dd182c034e8b933bc606770a4613d1cda8b4efbaf4aab45964c37b4c5",
+      "weex_mcp/adapters/__init__.py": "171416c7190768cc65ee451f4af72fa6119a2bcf2ca224ea8d3653dfb4c28a90",
+      "weex_mcp/adapters/account.py": "64380b9e64ca03e9c98e1b88aceae114408c07558a1158be79fb77cb1f7829bf",
+      "weex_mcp/adapters/broker_oauth.py": "263f0fb0958b6ed69eb6de463c27856235f72bb699f18b7add31adbe6a6af418",
+      "weex_mcp/adapters/market.py": "711ae452b18c202ce1fafb7d02445112d4b7acfc5beaf10c5f084b9d3351e86b",
+      "weex_mcp/adapters/partner.py": "2c5751b876af9c6e292f3d389dc55500b4e2b5549714b1b76f86c2ce4ed6b647",
+      "weex_mcp/adapters/rest_errors.py": "95074eb5076e234af90d29f99d81e8b4f3925e49401b6f9997cb866061ca26c0",
+      "weex_mcp/adapters/trade_guard.py": "7a56d0522e976f9d35e68b8aff7980f6648a0075063a428586abd12fdad51913",
+      "weex_mcp/adapters/trade_rest.py": "803d1d116d7b80825ab572a04a53551f3cdfff75d98ac0c09764c04cd0568961",
+      "weex_mcp/asgi_app.py": "201460d14b26254828fea3e546fadc8251a5c1183d4b947f6cbeca639ae1bc2f",
+      "weex_mcp/audit.py": "a84645aa393ea8d38aa118401d2d0a3daa764104df2465441d4c308ce547b033",
+      "weex_mcp/broker.py": "a96a4161121b45a02b68b3220a13703105d57dc4674d420a6909ea23ca96bcd0",
+      "weex_mcp/cloud.py": "277b3d3c343a751b88b3d94d9c11ef430b0911451d73c732587c82996c72d20d",
+      "weex_mcp/compatibility.py": "3de044241ba1fb549589cf18f20824f758729439eaaf6fbb20a0c21f247a5d19",
+      "weex_mcp/execution_authorization.py": "92e597bd4edee6ac2362dd60ee1c1692d3d384dcc473131c64b0e98155c4c253",
+      "weex_mcp/http_app.py": "7fa57e17ca4489f43884ffeda022af69eb2dbe9d395e9b4e695b0df25c0a186d",
+      "weex_mcp/invocation_context.py": "d54d9b106c632480233cb700d6370b2ae0ea82f123e4a182ce1ed8ae93aeecbf",
+      "weex_mcp/local.py": "dd4d37c533fef1d50236bb5365ed1f8fcef16c17bf987fc915a9ff5c002b4fc0",
+      "weex_mcp/protocol.py": "028fa8c3db8d47bd7496fdeac9fa555cf5f5949048d1a38cc384eb622cf01e8d",
+      "weex_mcp/reconciliation.py": "ea82942d328770ab1bde23d1dc1216c5025ad47eec82c3fa8593407f9391f65c",
+      "weex_mcp/request_description.py": "e86fb6e30f3f906fc5c87cfe3fc1895d5d8b4d4dbf715506cf1926a056831df4",
+      "weex_mcp/response.py": "00f65e4b80723b1ccf9f4255978ee75ba5e05c7b5353b969ef58776578b5d24a",
+      "weex_mcp/schema_validation.py": "8e3a48484cdc790518a5dcf69ce9b258e22a2a69120db7387f009b3421057f6d",
+      "weex_mcp/secret_provider.py": "15ce2cc7fbd49e8f7b0d370542b7b943201598c3cf1eaf1044e7292720579f85",
+      "weex_mcp/server.py": "b3b90bdc96132a7ae48bcd00d6bfd8e11ecd852d35c32eb0e5fb07d22bedd45b",
+      "weex_mcp/service.py": "83b3f5da0be17c3b11e9623c82128184f653271982469a2b52fca55f78ebbd8f",
+      "weex_mcp/settings.py": "aa36c99bcfe64fc1f13b6940060a12439a714af7d0a4cb6acab469b449f937b4",
+      "weex_mcp/stdio_server.py": "6324866af522db4c35b106b1b7ca4865c6c3b036d426c805d3521c7cce4dc3a8",
+      "weex_mcp/tool_registry.py": "e844bc2703a3ddb0f7e82134406a23c89f9f079e4e6954e106ea251a27145e14",
+      "weex_mcp/tools/__init__.py": "e62ea4c283f2e39d43873fa4552d32630d109f236c61282f4494871bba20bb4f",
+      "weex_mcp/tools/account.py": "e313e195f6a82fc112f95392eafbddb083c97fd29b1ebb5bc2c77cc61c8aa1e7",
+      "weex_mcp/tools/broker_oauth.py": "f7f7903500b2a3b2b180974c6586a94d13e70ec1af8b26b23a3d45ca18c1c3a5",
+      "weex_mcp/tools/market.py": "ce8b5eb7c1c7f0f091a4232258a75281dcd1fcaa258c3b8591cfa302973c6f1c",
+      "weex_mcp/tools/partner.py": "6896f56f33a27bbe803ce42895a44d785ec6aced5ac5b75e63781ef31b9b358e",
+      "weex_mcp/tools/trade.py": "c09495cd8dcc36c8b387a4a8f569e1d1b1368f38ddc2a82619f1454671417f2f",
+      "weex_mcp/trade_execution.py": "2d95f85d383904a1209a702d9d62ce77b74253534057c7c658219b035816eb34"
     },
     "versions": {
-      "package": "0.3.4",
+      "package": "0.3.21",
       "tool_contract": "2",
       "manifest": "2",
       "output": "1",
@@ -28,13 +71,13 @@
       "transport_meta": "1",
       "grant": "2"
     },
-    "boundary_contract_digest": "sha256:15a8e64916a3227b32c431afae9b6b9de55ca350cf2291c6722f33694b828e38",
+    "boundary_contract_digest": "sha256:393fe37f8f4922e2be7961bae7b68811ebd693d55d9ba41e69f543cf41a4071f",
     "direct_tools_digest": "sha256:3a1bb1e3e1e042dbe1c63195608a490c48b7958a8590b99fdd0df5a7b6160f7a",
     "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
-    "inventory_digest": "sha256:95737d9647cdecd8eae2d67a9fbb823cc9b56753522459fa55603cfea73fddc1",
-    "matrix_digest": "sha256:e22f0bf10bdea948a2ae98cd9fab3dc6b0d09880fb3ca197af9dc7191d29e4e7",
+    "inventory_digest": "sha256:f1a5ce38131aceac8492a364a8d5154e18188c63ebbc8ffe00fdb20bbebf7877",
+    "matrix_digest": "sha256:dd4b579a7309561b431bac5b9ee96a904d3908ab79c51ea7117f4bf0d434c91b",
     "source_catalog_digests": {
-      "contract": "sha256:7bb353ef83f9fcdf6edcc9e25078b1fad1896e1c207bc60bf86935cec52a732e",
+      "contract": "sha256:2c462bfb7694dc252e7c90c676701dc0482de9724aca378fca4f662e8065aa93",
       "spot": "sha256:e6835a8bdd983115c68e8a8afddf8e99461f7eb33a29bd15bd0a72e7712c516f",
       "partner": "sha256:7b8d50443adbf5992587f827d0f99515810b3ef4a6d829cf4e1b81021c321082"
     },
@@ -44,18 +87,18 @@
         "trade_enabled": false,
         "tool_count": 31,
         "tool_set_digest": "sha256:5243852221e5444f54531937befec646116795794cf6875ba3166cddd5b424e6",
-        "schema_digest": "sha256:81082c1c674b395dc9f75aac88a45e3fc254ca7f067e36dcd88dea0db8ed1879",
-        "manifest_digest": "sha256:989a1fd6ddf536e70e489baa73d6265786c82dfcb8d705117bee0fe482c9a494",
-        "boundary_static_manifest_digest": "sha256:972132d87cd33918ca539e92190b6722c0d60eaabb2cef056dae196c604da790"
+        "schema_digest": "sha256:98ce9589e75bef95006754175b3a702f3c8bc3d6dbf1b9f3b6c222ff3254ad05",
+        "manifest_digest": "sha256:901ebc19c9cf0ba7475296554590f81d250ad3d06f55f239d05309dd114b80d8",
+        "boundary_static_manifest_digest": "sha256:eb5816bffc42137f71b84e24f867e5364e4e3dc273d6ba0f9f2a96bb5495e8e9"
       },
       {
         "runtime_profile": "local_user",
         "trade_enabled": true,
         "tool_count": 45,
         "tool_set_digest": "sha256:246242baa02e371244c55fa3bb94747f2df3222d189796b29a1ec0280c4f2b59",
-        "schema_digest": "sha256:d37b4f7c217dfe9539f231f881d4d448c4f83c811e8d5a643fbf68d43f2ccb80",
-        "manifest_digest": "sha256:e77d8667b207e1471d6c6cd91dbd618acccc57e3ce8a34f5f522e8ed7c35db51",
-        "boundary_static_manifest_digest": "sha256:4aa9a1e11737e48921c484d45a574c1e19ad0af1612cea35dcd87df18e9cdbef"
+        "schema_digest": "sha256:9f9bebcb4da1ae212624628bc3fe0598fec5d1249727381093d72d038d4618ae",
+        "manifest_digest": "sha256:d4ded65b2748010f66d40958c5a47d66499ec4895c51e9acd62e9f8dc4dcf5ac",
+        "boundary_static_manifest_digest": "sha256:bfe314097de482c1bf1b7bcb8f69fb81d86f162b0e27a2c1af17722d0a050d65"
       }
     ]
   },
@@ -87,7 +130,7 @@
       "status": "golden_verified",
       "contract_operations": 31,
       "spot_operations": 20,
-      "operation_matrix_sha256": "bfbbfb1d2299d8461f5b8ade9c280284328f66b0dc5be508a209642e578cfb3f",
+      "operation_matrix_sha256": "ded98daca7d0000ec0397cd04c1cdb897339b727de1aad2a54d4c739eadfa99b",
       "test": "tests/test_weex_mcp_read_compat.py",
       "direct_rest_fallback": false
     },
@@ -153,8 +196,8 @@
         "type": {
           "decision": "map",
           "target": "adjustment",
-        "source": "catalog",
-        "value_transform": "position_margin_adjustment_v1"
+          "source": "catalog",
+          "value_transform": "position_margin_adjustment_v1"
         }
       },
       "target": {
@@ -212,8 +255,8 @@
         "marginType": {
           "decision": "map",
           "target": "margin_mode",
-        "source": "catalog",
-        "value_transform": "margin_mode_v1"
+          "source": "catalog",
+          "value_transform": "margin_mode_v1"
         },
         "separatedType": {
           "decision": "map",
@@ -648,8 +691,8 @@
         "autoAppendMargin": {
           "decision": "map",
           "target": "enabled",
-        "source": "catalog",
-        "value_transform": "strict_boolean_v1"
+          "source": "catalog",
+          "value_transform": "strict_boolean_v1"
         }
       },
       "target": {
@@ -709,23 +752,23 @@
         "marginType": {
           "decision": "map",
           "target": "margin_mode",
-        "source": "catalog",
-        "value_transform": "margin_mode_v1"
+          "source": "catalog",
+          "value_transform": "margin_mode_v1"
         },
         "crossLeverage": {
-        "decision": "map",
-        "target": "cross_leverage",
-        "source": "catalog"
+          "decision": "map",
+          "target": "cross_leverage",
+          "source": "catalog"
         },
         "isolatedLongLeverage": {
-        "decision": "map",
-        "target": "isolated_long_leverage",
-        "source": "catalog"
+          "decision": "map",
+          "target": "isolated_long_leverage",
+          "source": "catalog"
         },
         "isolatedShortLeverage": {
-        "decision": "map",
-        "target": "isolated_short_leverage",
-        "source": "catalog"
+          "decision": "map",
+          "target": "isolated_short_leverage",
+          "source": "catalog"
         }
       },
       "target": {
@@ -3223,14 +3266,14 @@
         "orderIds": {
           "decision": "map",
           "target": "order_ids",
-        "source": "catalog",
-        "value_transform": "canonical_string_list_v1"
+          "source": "catalog",
+          "value_transform": "canonical_string_list_v1"
         },
         "origClientOrderIds": {
           "decision": "map",
-        "target": "client_order_ids",
-        "source": "catalog",
-        "value_transform": "canonical_string_list_v1"
+          "target": "client_order_ids",
+          "source": "catalog",
+          "value_transform": "canonical_string_list_v1"
         }
       },
       "target": {
@@ -3286,45 +3329,45 @@
       ],
       "field_decisions": {
         "symbol": {
-        "decision": "fanout",
-        "target": "orders[].symbol",
-        "source": "catalog",
-        "fanout_scope": "single_batch_argument"
+          "decision": "fanout",
+          "target": "orders[].symbol",
+          "source": "catalog",
+          "fanout_scope": "single_batch_argument"
         },
         "orderList": {
           "decision": "map",
           "target": "orders",
-        "source": "catalog",
-        "value_transform": "spot_batch_orders_v1"
+          "source": "catalog",
+          "value_transform": "spot_batch_orders_v1"
         },
         "orderList[].side": {
           "decision": "map",
-        "target": "orders[].side",
+          "target": "orders[].side",
           "source": "catalog"
         },
         "orderList[].type": {
           "decision": "map",
-        "target": "orders[].order_type",
+          "target": "orders[].order_type",
           "source": "catalog"
         },
         "orderList[].timeInForce": {
           "decision": "map",
-        "target": "orders[].time_in_force",
+          "target": "orders[].time_in_force",
           "source": "catalog"
         },
         "orderList[].quantity": {
           "decision": "map",
-        "target": "orders[].quantity",
+          "target": "orders[].quantity",
           "source": "catalog"
         },
         "orderList[].price": {
           "decision": "map",
-        "target": "orders[].price",
+          "target": "orders[].price",
           "source": "catalog"
         },
         "orderList[].newClientOrderId": {
           "decision": "map",
-        "target": "orders[].client_order_id",
+          "target": "orders[].client_order_id",
           "source": "catalog"
         }
       },
@@ -3481,6 +3524,7 @@
       "request_transport": "query",
       "catalog_request_fields": [
         "symbol",
+        "orderId",
         "startTime",
         "endTime",
         "limit",
@@ -3490,6 +3534,11 @@
         "symbol": {
           "decision": "map",
           "target": "symbol",
+          "source": "catalog"
+        },
+        "orderId": {
+          "decision": "map",
+          "target": "order_id",
           "source": "catalog"
         },
         "startTime": {
@@ -3914,14 +3963,14 @@
         "fixed_arguments": {
           "market": "futures",
           "trading_mode": "live",
-        "order_kind": "normal"
+          "order_kind": "normal"
         },
-      "derived_arguments": {
-        "scope": {
-          "rule": "symbol_or_all_v1",
-          "empty_scope": "all_with_explicit_confirmation"
-        }
-      },
+        "derived_arguments": {
+          "scope": {
+            "rule": "symbol_or_all_v1",
+            "empty_scope": "all_with_explicit_confirmation"
+          }
+        },
         "confirm_tool": "trade_confirm_cancel_scope",
         "hosts": [
           "generic",
@@ -3972,14 +4021,14 @@
         "fixed_arguments": {
           "market": "futures",
           "trading_mode": "live",
-        "order_kind": "conditional"
+          "order_kind": "conditional"
         },
-      "derived_arguments": {
-        "scope": {
-          "rule": "symbol_or_all_v1",
-          "empty_scope": "all_with_explicit_confirmation"
-        }
-      },
+        "derived_arguments": {
+          "scope": {
+            "rule": "symbol_or_all_v1",
+            "empty_scope": "all_with_explicit_confirmation"
+          }
+        },
         "confirm_tool": "trade_confirm_cancel_scope",
         "hosts": [
           "generic",
@@ -4079,8 +4128,8 @@
         "orderIdList": {
           "decision": "map",
           "target": "order_ids",
-        "source": "catalog",
-        "value_transform": "canonical_string_list_v1"
+          "source": "catalog",
+          "value_transform": "canonical_string_list_v1"
         },
         "origClientOrderIdList": {
           "decision": "map",
@@ -4205,10 +4254,10 @@
         },
         "confirm_tool": "trade_confirm_close_positions",
         "derived_arguments": {
-        "scope": {
-          "rule": "position_symbol_or_all_v1",
-          "empty_scope": "all_with_explicit_confirmation"
-        }
+          "scope": {
+            "rule": "position_symbol_or_all_v1",
+            "empty_scope": "all_with_explicit_confirmation"
+          }
         },
         "hosts": [
           "generic",
@@ -4868,66 +4917,66 @@
       },
       "nested_field_decisions": {
         "batchOrders": {
-        "batchOrders[].symbol": {
-          "decision": "map",
-          "target": "orders[].symbol",
-          "source": "catalog"
-        },
-        "batchOrders[].side": {
-          "decision": "map",
-          "target": "orders[].side",
-          "source": "catalog"
-        },
-        "batchOrders[].positionSide": {
-          "decision": "map",
-          "target": "orders[].position_side",
-          "source": "catalog"
-        },
-        "batchOrders[].type": {
-          "decision": "map",
-          "target": "orders[].order_type",
-          "source": "catalog"
-        },
-        "batchOrders[].timeInForce": {
-          "decision": "map",
-          "target": "orders[].time_in_force",
-          "source": "catalog"
-        },
-        "batchOrders[].quantity": {
-          "decision": "map",
-          "target": "orders[].quantity",
-          "source": "catalog"
-        },
-        "batchOrders[].price": {
-          "decision": "map",
-          "target": "orders[].price",
-          "source": "catalog"
-        },
-        "batchOrders[].newClientOrderId": {
-          "decision": "map",
-          "target": "orders[].client_order_id",
-          "source": "catalog"
-        },
-        "batchOrders[].tpTriggerPrice": {
-          "decision": "map",
-          "target": "orders[].tp_trigger_price",
-          "source": "catalog"
-        },
-        "batchOrders[].slTriggerPrice": {
-          "decision": "map",
-          "target": "orders[].sl_trigger_price",
-          "source": "catalog"
-        },
-        "batchOrders[].TpWorkingType": {
-          "decision": "map",
-          "target": "orders[].tp_working_type",
-          "source": "catalog"
-        },
-        "batchOrders[].SlWorkingType": {
-          "decision": "map",
-          "target": "orders[].sl_working_type",
-          "source": "catalog"
-        }
+          "batchOrders[].symbol": {
+            "decision": "map",
+            "target": "orders[].symbol",
+            "source": "catalog"
+          },
+          "batchOrders[].side": {
+            "decision": "map",
+            "target": "orders[].side",
+            "source": "catalog"
+          },
+          "batchOrders[].positionSide": {
+            "decision": "map",
+            "target": "orders[].position_side",
+            "source": "catalog"
+          },
+          "batchOrders[].type": {
+            "decision": "map",
+            "target": "orders[].order_type",
+            "source": "catalog"
+          },
+          "batchOrders[].timeInForce": {
+            "decision": "map",
+            "target": "orders[].time_in_force",
+            "source": "catalog"
+          },
+          "batchOrders[].quantity": {
+            "decision": "map",
+            "target": "orders[].quantity",
+            "source": "catalog"
+          },
+          "batchOrders[].price": {
+            "decision": "map",
+            "target": "orders[].price",
+            "source": "catalog"
+          },
+          "batchOrders[].newClientOrderId": {
+            "decision": "map",
+            "target": "orders[].client_order_id",
+            "source": "catalog"
+          },
+          "batchOrders[].tpTriggerPrice": {
+            "decision": "map",
+            "target": "orders[].tp_trigger_price",
+            "source": "catalog"
+          },
+          "batchOrders[].slTriggerPrice": {
+            "decision": "map",
+            "target": "orders[].sl_trigger_price",
+            "source": "catalog"
+          },
+          "batchOrders[].TpWorkingType": {
+            "decision": "map",
+            "target": "orders[].tp_working_type",
+            "source": "catalog"
+          },
+          "batchOrders[].SlWorkingType": {
+            "decision": "map",
+            "target": "orders[].sl_working_type",
+            "source": "catalog"
+          }
         }
       },
       "target": {
@@ -5148,11 +5197,11 @@
           "trading_mode": "live",
           "operation": "place"
         },
-      "derived_arguments": {
-        "acknowledge_full_position": {
-          "rule": "quantity_zero_or_missing_v1"
-        }
-      },
+        "derived_arguments": {
+          "acknowledge_full_position": {
+            "rule": "quantity_zero_or_missing_v1"
+          }
+        },
         "confirm_tool": "trade_confirm_tp_sl",
         "hosts": [
           "generic",

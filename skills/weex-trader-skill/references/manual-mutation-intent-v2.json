@@ -1,5 +1,232 @@
 {
   "$defs": {
+    "manual_archive_audit_record": {
+      "additionalProperties": false,
+      "properties": {
+        "archived_at": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "audit_version": {
+          "const": 2
+        },
+        "intent": {
+          "allOf": [
+            {
+              "$ref": "#"
+            },
+            {
+              "properties": {
+                "legacy": {
+                  "type": "null"
+                },
+                "reconciliation": {
+                  "properties": {
+                    "status": {
+                      "const": "UNRESOLVED"
+                    }
+                  },
+                  "required": [
+                    "status"
+                  ]
+                },
+                "state": {
+                  "const": "REVIEW_REQUIRED"
+                },
+                "tool_name": {
+                  "const": "trade_place_order"
+                }
+              },
+              "required": [
+                "state",
+                "tool_name",
+                "legacy",
+                "reconciliation"
+              ]
+            }
+          ]
+        },
+        "manual_archive": {
+          "additionalProperties": false,
+          "properties": {
+            "archive_digest": {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "candidate": {
+              "additionalProperties": false,
+              "properties": {
+                "client_order_id": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "order_id": {
+                  "pattern": "^[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "status": {
+                  "pattern": "^[A-Z_]{1,32}$",
+                  "type": "string"
+                },
+                "symbol": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "order_id",
+                "client_order_id",
+                "symbol",
+                "status"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "archive_digest",
+            "candidate"
+          ],
+          "type": "object"
+        },
+        "record_digest": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "audit_version",
+        "archived_at",
+        "intent",
+        "manual_archive",
+        "record_digest"
+      ],
+      "type": "object",
+      "x-invariants": [
+        "A local review disposition does not resolve the exchange order or revive the grant.",
+        "The archive digest binds the intent, stable profile, prepared artifact and execution digests, grant and claim, and fresh candidate.",
+        "The original unresolved intent, latest MCP evidence digest, and safe candidate are retained in the owner-only audit journal before the slot may be replaced."
+      ],
+      "x-record-digest": {
+        "algorithm": "sha256",
+        "canonicalization": "UTF-8 JSON with ensure_ascii=false, sort_keys=true, separators=(',', ':'), and allow_nan=false",
+        "excludes": [
+          "record_digest"
+        ]
+      }
+    },
+    "reviewed_mutation_archive_audit_record": {
+      "additionalProperties": false,
+      "properties": {
+        "archived_at": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "audit_version": {
+          "const": 3
+        },
+        "intent": {
+          "allOf": [
+            {
+              "$ref": "#"
+            },
+            {
+              "properties": {
+                "legacy": {
+                  "type": "null"
+                },
+                "reconciliation": {
+                  "properties": {
+                    "status": {
+                      "enum": [
+                        "UNRESOLVED",
+                        "MANUAL_REVIEW_REQUIRED"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "status"
+                  ]
+                },
+                "state": {
+                  "const": "REVIEW_REQUIRED"
+                },
+                "tool_name": {
+                  "not": {
+                    "const": "trade_place_order"
+                  }
+                }
+              },
+              "required": [
+                "state",
+                "tool_name",
+                "legacy",
+                "reconciliation"
+              ]
+            }
+          ]
+        },
+        "manual_archive": {
+          "additionalProperties": false,
+          "properties": {
+            "archive_digest": {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "evidence": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "digest"
+              ],
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "manual",
+                    "query",
+                    "per_item"
+                  ]
+                },
+                "digest": {
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "required": [
+            "archive_digest",
+            "evidence"
+          ],
+          "type": "object"
+        },
+        "record_digest": {
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "audit_version",
+        "archived_at",
+        "intent",
+        "manual_archive",
+        "record_digest"
+      ],
+      "type": "object",
+      "x-invariants": [
+        "Local reviewed archival does not resolve an exchange outcome or revive an execution grant.",
+        "The archive digest binds the intent and tool, stable profile and routes, prepared and execution digests, grant and claim, and reviewed MCP evidence.",
+        "Manual evidence must match a manual_review template and MANUAL_REVIEW_REQUIRED; query and per_item evidence require their matching template and UNRESOLVED.",
+        "The unresolved intent and validated evidence are durably archived before the manual slot becomes replaceable."
+      ],
+      "x-record-digest": {
+        "algorithm": "sha256",
+        "canonicalization": "UTF-8 JSON with ensure_ascii=false, sort_keys=true, separators=(',', ':'), and allow_nan=false",
+        "excludes": [
+          "record_digest"
+        ]
+      }
+    },
     "terminal_audit_record": {
       "additionalProperties": false,
       "properties": {
@@ -1852,7 +2079,23 @@
           "const": "2"
         },
         "package": {
-          "const": "0.3.4"
+          "enum": [
+            "0.3.21",
+            "0.3.20",
+            "0.3.19",
+            "0.3.17",
+            "0.3.15",
+            "0.3.14",
+            "0.3.13",
+            "0.3.12",
+            "0.3.11",
+            "0.3.8",
+            "0.3.6",
+            "0.3.4",
+            "0.3.3",
+            "0.3.2",
+            "0.3.1"
+          ]
         },
         "prepare": {
           "const": "1"
@@ -2348,7 +2591,7 @@
     "reconciliation",
     "legacy"
   ],
-  "schema_digest": "sha256:ef5fd583400c324a202d5630ace2832e8f5af4494fe293fc6162f10b07f4456d",
+  "schema_digest": "sha256:ec550919f42ba031cf33a1521b3d82b50449ffda2cf1e8421e32ccab92ab7547",
   "type": "object",
   "x-invariants": [
     "PreparedMutation is persisted byte-for-byte and is never reconstructed by the Skill.",
@@ -2357,11 +2600,12 @@
     "contract_versions.boundary_contract_digest equals the boundary contract selected by the Gateway for this intent.",
     "CONFIRMED intent and ISSUED grant are written in one file-lock transaction.",
     "Skill code issues grants but never calls claim, finalize, or recover.",
-    "reconcile accepts only intent_id and consumes the stored reconciliation template.",
+    "Regular reconciliation consumes the stored intent and template; explicit local archival separately confirms a bound review digest without changing the exchange outcome.",
     "Skill persists the evidence_digest returned by MCP ReconciliationResult byte-for-byte and never computes or replaces it.",
     "legacy previews are never converted into v2 grants.",
     "The legacy migration envelope stores only source metadata and reconciliation evidence; it never fabricates PreparedMutation, grant, binding, argument, digest, or request identity fields.",
-    "PreparedMutation expires_at is Unix milliseconds and is never multiplied by 1000."
+    "PreparedMutation expires_at is Unix milliseconds and is never multiplied by 1000.",
+    "Recognized previous package records may be read and archived but cannot execute under the current pin."
   ],
   "x-single-slot": {
     "blocking_states": [
@@ -2370,6 +2614,7 @@
       "CLAIMED",
       "REVIEW_REQUIRED"
     ],
+    "manual_archive_policy": "replace_only_after_durable_bound_unresolved_archive",
     "replaceable_states": [
       "NOT_SENT_TERMINAL",
       "DEFINITIVE_REJECTION",
@@ -2381,6 +2626,7 @@
       "RESOLVED_REJECTED",
       "RESOLVED_NOT_SENT"
     ],
-    "unclaimed_expiry_policy": "expired_unclaimed_is_archivable_and_replaceable"
+    "unclaimed_expiry_policy": "expired_unclaimed_is_archivable_and_replaceable",
+    "unclaimed_discard_policy": "matching_unclaimed_preview_without_grant_only"
   }
 }

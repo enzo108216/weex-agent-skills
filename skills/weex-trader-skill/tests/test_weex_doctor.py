@@ -218,6 +218,10 @@ class DoctorMcpTests(unittest.TestCase):
             get_default_profile_id=mock.Mock(
                 return_value="profile-a" if profile_ready else None
             ),
+            get_profile_by_id=mock.Mock(return_value=SimpleNamespace(
+                spot_base_url="https://api-spot.weex.com:443",
+                contract_base_url="https://api-contract.weex.com",
+            )),
             profile_has_credentials_by_id=mock.Mock(
                 return_value=profile_ready
             ),
@@ -357,6 +361,34 @@ class DoctorMcpTests(unittest.TestCase):
         self.assertEqual(report["action_required"], "configure_profile_credentials")
         key_probe.assert_called_once_with()
 
+    def test_mcp_report_rejects_legacy_profile_url_path_without_exposing_it(self) -> None:
+        for field in ("spot_base_url", "contract_base_url"):
+            with self.subTest(field=field):
+                store, _ = self._store(
+                    state="unlocked",
+                    key_status={"present": True, "valid": True, "length": 64, "fp_sha256": "b" * 16},
+                )
+                setattr(store.get_profile_by_id.return_value, field, "https://private-route.weex.tech:443/private-prefix")
+                with (
+                    mock.patch.object(doctor, "_probe_local_mcp_runtime", side_effect=self._runtime_probe()),
+                    mock.patch.object(doctor, "_load_profile_store_module", return_value=store),
+                ):
+                    report = doctor.build_mcp_report("en")
+
+                self.assertEqual(report["action_required"], "configure_profile_origin")
+                self.assertTrue(report["read_contract_ready"])
+                self.assertFalse(report["profile_ready"])
+                self.assertFalse(report["read_ready"])
+                self.assertFalse(report["trade_ready"])
+                store.get_profile_by_id.assert_called_once_with("profile-a")
+                store.profile_has_credentials_by_id.assert_not_called()
+                rendered = doctor.render_mcp_report("en", report)
+                self.assertIn("path prefix", rendered)
+                for output in (rendered, json.dumps(report)):
+                    self.assertNotIn("private-route", output)
+                    self.assertNotIn("private-prefix", output)
+                    self.assertNotIn("profile-a", output)
+
     def test_mcp_report_keeps_read_contract_ready_when_dynamic_private_read_is_unavailable(self) -> None:
         def probe(*, trade_enabled: bool = False):
             status = self._runtime_status(trade_enabled=trade_enabled)
@@ -402,6 +434,27 @@ class DoctorMcpTests(unittest.TestCase):
         self.assertEqual(failed["action_required"], "repair_mcp_gateway")
         self.assertNotIn("AK_LEAK", json.dumps(failed, sort_keys=True))
         self.assertNotIn("/private/path", json.dumps(failed, sort_keys=True))
+
+    def test_mcp_report_catalog_checks_do_not_claim_trade_is_ready(self) -> None:
+        store, _ = self._store(
+            state="unlocked",
+            key_status={"present": True, "valid": True, "length": 64, "fp_sha256": "b" * 16},
+        )
+
+        def probe(*, trade_enabled: bool = False):
+            status = self._runtime_status(trade_enabled=trade_enabled)
+            status.update(catalog_only=True, private_read_ready=False, mutation_ready=False)
+            return status
+
+        with mock.patch.object(doctor, "_probe_local_mcp_runtime", side_effect=probe), (
+            mock.patch.object(doctor, "_load_profile_store_module", return_value=store)
+        ):
+            report = doctor.build_mcp_report("en")
+
+        self.assertTrue(report["trade_contract_ready"])
+        self.assertTrue(report["read_ready"])
+        self.assertFalse(report["trade_ready"])
+        self.assertEqual(report["action_required"], "trade_runtime_not_verified")
 
     def test_mcp_report_rejects_conflicting_runtime_action_before_vault_probe(self) -> None:
         runtime = self._runtime_status()

@@ -11,6 +11,7 @@ import platform
 import sys
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from weex_agent_state import refresh_agent_records
 from weex_gui_bootstrap import (
@@ -68,6 +69,7 @@ TEXTS = {
         "label_vault_state": "Vault state",
         "label_binding_key": "Binding key",
         "label_action_required": "Action required",
+        "recommend_profile_origin": "Verify the intended API route, then configure the saved profile with its HTTPS origin. A path prefix is unsupported.",
         "value_yes": "yes",
         "value_no": "no",
         "value_ready": "ready",
@@ -115,6 +117,7 @@ TEXTS = {
         "label_vault_state": "Vault 状态",
         "label_binding_key": "Binding key",
         "label_action_required": "需要操作",
+        "recommend_profile_origin": "请先核实正确的 API 路由，再为已保存账户配置对应的 HTTPS 源地址。当前不支持路径前缀。",
         "value_yes": "是",
         "value_no": "否",
         "value_ready": "已就绪",
@@ -411,16 +414,17 @@ def _mcp_runtime_ready(runtime: dict[str, Any], *, trade_enabled: bool) -> bool:
 def build_mcp_report(language: str) -> dict[str, Any]:
     resolve_language(language)
     agent_state = importlib.import_module("weex_agent_state")
+    read_catalog_only = trade_catalog_only = False
     try:
-        runtime = agent_state.project_mcp_status(
-            _probe_local_mcp_runtime(trade_enabled=False)
-        )
+        read_probe = _probe_local_mcp_runtime(trade_enabled=False)
+        read_catalog_only = read_probe.get("catalog_only") is True
+        runtime = agent_state.project_mcp_status(read_probe)
     except Exception:
         runtime = _failed_mcp_runtime_status(trade_enabled=False)
     try:
-        trade_runtime = agent_state.project_mcp_status(
-            _probe_local_mcp_runtime(trade_enabled=True)
-        )
+        trade_probe = _probe_local_mcp_runtime(trade_enabled=True)
+        trade_catalog_only = trade_probe.get("catalog_only") is True
+        trade_runtime = agent_state.project_mcp_status(trade_probe)
     except Exception:
         trade_runtime = _failed_mcp_runtime_status(trade_enabled=True)
 
@@ -428,8 +432,10 @@ def build_mcp_report(language: str) -> dict[str, Any]:
         runtime,
         trade_enabled=False,
     )
+    # Local catalog probes do not load credentials. Vault, binding-key and
+    # profile checks below own readiness for a real operation.
     read_runtime_ready = bool(
-        read_contract_ready and runtime.get("private_read_ready") is True
+        read_contract_ready and (read_catalog_only or runtime.get("private_read_ready") is True)
     )
     trade_contract_ready = _mcp_runtime_ready(
         trade_runtime,
@@ -493,15 +499,22 @@ def build_mcp_report(language: str) -> dict[str, Any]:
                 else:
                     try:
                         profile_id = store.get_default_profile_id()
+                        profile = store.get_profile_by_id(profile_id) if isinstance(profile_id, str) and profile_id else None
+                        profile_has_route_prefix = profile is not None and any(
+                            urlsplit(url).path not in {"", "/"}
+                            for url in (profile.spot_base_url, profile.contract_base_url)
+                        )
                         profile_ready = bool(
-                            isinstance(profile_id, str)
-                            and profile_id
+                            profile is not None
+                            and not profile_has_route_prefix
                             and store.profile_has_credentials_by_id(profile_id) is True
                         )
                     except Exception:
                         action_required = "repair_vault"
                     else:
-                        if not profile_ready:
+                        if profile_has_route_prefix:
+                            action_required = "configure_profile_origin"
+                        elif not profile_ready:
                             action_required = "configure_profile_credentials"
                         else:
                             read_ready = True
@@ -518,6 +531,7 @@ def build_mcp_report(language: str) -> dict[str, Any]:
                                     runtime_actions[0]
                                     if isinstance(runtime_actions, list)
                                     and runtime_actions
+                                    else "trade_runtime_not_verified" if trade_catalog_only
                                     else "repair_mcp_runtime"
                                 )
                             else:
@@ -554,6 +568,8 @@ def render_mcp_report(language: str, payload: dict[str, Any]) -> str:
         else t(resolved_language, "value_not_ready")
     )
     action = payload["action_required"] or t(resolved_language, "value_none")
+    if action == "configure_profile_origin":
+        action = f"{action}. {t(resolved_language, 'recommend_profile_origin')}"
     return "\n".join(
         [
             f"{t(resolved_language, 'label_mcp_runtime')}: {runtime_label}",

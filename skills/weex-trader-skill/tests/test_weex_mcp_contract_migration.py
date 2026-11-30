@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import importlib
+import json
+import shutil
 import os
 import sys
 import tempfile
@@ -70,6 +72,29 @@ class MatrixDriverTests(unittest.TestCase):
         self.assertTrue(self.validate(cases))
         self.assertFalse(self.validate(cases[:-1]))
         self.assertFalse(self.validate([*cases[:-1], cases[0]]))
+
+    def test_local_matrix_pin_accepts_but_does_not_merge_public_composition(self) -> None:
+        driver = importlib.import_module("verify_mcp_contract_matrix")
+        original = SCRIPTS.parent / "references"
+        with tempfile.TemporaryDirectory() as directory:
+            trader = Path(directory)
+            refs = trader / "references"
+            refs.mkdir()
+            for name in ("mcp-compat-field-inventory-v1.json", "mcp-compat-field-source-matrix-v1.json"):
+                shutil.copyfile(original / name, refs / name)
+            mapping_path = refs / "mcp-capability-mapping.json"
+            mapping = json.loads((original / mapping_path.name).read_text(encoding="utf-8"))
+            profiles = mapping["verified_mcp_candidate"]["compatibility_profiles"]
+            public = dict(profiles[0], runtime_profile="default", trade_enabled=False, tool_count=13)
+            profiles.append(public)
+            mapping_path.write_text(json.dumps(mapping), encoding="utf-8")
+            local = driver._read_pin(trader)["profiles"]
+            self.assertEqual(set(local), {False, True})
+            self.assertEqual(local[False]["runtime_profile"], "local_user")
+            profiles.append(public)
+            mapping_path.write_text(json.dumps(mapping), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "compatibility profile"):
+                driver._read_pin(trader)
 
     def test_crossed_readiness_and_unverified_failures_cannot_pass(self) -> None:
         for override in (
@@ -224,6 +249,13 @@ class HistoricalIntentMatrixTests(unittest.TestCase):
                 intent_state.FileManualIntentStore(
                     runtime_loader=intent_fixtures.fake_runtime_models, clock=lambda: 500,
                 ).load(**binding)
+
+
+class ImmediatePreviousPinIntentMatrixTests(HistoricalIntentMatrixTests):
+    old_versions = {
+        "package": "0.3.14", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
+        "boundary_contract_digest": "sha256:6e09f652bf7d640b66b5c747133f1050abc2b632fc1dc901d4b2bb339b9d5f77",
+    }
 
 
 if __name__ == "__main__":

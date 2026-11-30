@@ -18,8 +18,8 @@ Symptom:
 
 Action:
 
-- run `scripts/weex_runtime_setup.py --pretty` with the same launcher when you want one command to recover `pip` + install `requirements.lock` with hash verification
-- private contract and spot CLIs will also auto-attempt that helper before they give up on missing dependencies
+- run `scripts/weex_runtime_setup.py --pretty` with the same launcher to recover `pip`, install `requirements.lock`, and verify the pinned MCP runtime
+- private contract and spot CLIs will also auto-attempt that helper on missing dependencies unless `--dry-run` is set
 - install `requirements.lock` with `--require-hashes` using the same interpreter used to launch the scripts
 - retry with the same launcher (`py -3` on Windows, `python3` on macOS/Linux)
 
@@ -36,8 +36,8 @@ Action:
 - run `python3 scripts/weex_doctor.py mcp --pretty` (`py -3` on Windows)
 - install the exact verified wheel selected by `references/mcp-capability-mapping.json`; do not substitute a same-version wheel with different hashes
 - repair the installed package when the tool/schema/manifest digest does not match
-- note that `scripts/weex_runtime_setup.py` installs `requirements.lock` only and does not install an unpublished MCP candidate
-- retry only after both read and, when needed, Trade readiness are true; never fall back to direct REST
+- full setup needs a verified MCP runtime as well as `requirements.lock`; for a source-only install, supply the pinned wheel as described in [Installing the verified MCP wheel](script-operations.md#installing-the-verified-mcp-wheel)
+- retry reads after the package and manifest are ready. The read-only doctor does not verify Trade execution for this candidate. For a trading issue, use the normal preview flow for the intended saved profile and trading mode; never fall back to direct REST
 
 ### Invalid Runtime Environment Override
 

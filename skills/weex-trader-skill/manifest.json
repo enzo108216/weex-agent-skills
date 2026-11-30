@@ -351,7 +351,6 @@
       "WEEX_TRADER_SKILL_HOME": "Override the runtime state directory for profiles, vault data, and agent cache.",
       "WEEX_API_TIMEOUT": "Override MCP upstream timeout in seconds; Partner defaults to 30 seconds.",
       "WEEX_AUTO_TRADE_NOTIFICATION_MODE": "Set to disabled only for controlled tests or an operator-approved environment where automated-authorization OS notifications are intentionally suppressed.",
-      "WEEX_ORDER_INTENT_TTL_SECONDS": "Override the pending order confirmation TTL in seconds for trade guard flows.",
       "WEEX_GUI_FORCE_FOREGROUND": "Disable GUI auto-detach and keep the GUI entrypoint attached to the current shell, which can reintroduce a Terminal/cmd window."
     }
   },

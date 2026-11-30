@@ -135,7 +135,7 @@ class McpBoundaryContractTests(unittest.TestCase):
         contract = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 
         self.assertEqual(contract["schema_version"], 2)
-        self.assertEqual(contract["candidate_versions"]["package"], "0.3.4")
+        self.assertEqual(contract["candidate_versions"]["package"], "0.3.21")
         self.assertEqual(contract["candidate_versions"]["grant"], "2")
         self.assertEqual(
             contract["source_baselines"],
@@ -509,7 +509,7 @@ class McpBoundaryContractTests(unittest.TestCase):
 
         self.assertTrue(report["ok"])
         self.assertEqual(report["capabilities"], 79)
-        self.assertEqual(report["field_decisions"], 2448)
+        self.assertEqual(report["field_decisions"], 2450)
         self.assertEqual(report["direct_tools"], 14)
         self.assertEqual(report["legacy_writes"], 21)
         self.assertEqual(report["auto_operations"], 6)
@@ -536,7 +536,7 @@ class McpBoundaryContractTests(unittest.TestCase):
         self.assertEqual(schema["intent_version"], 2)
         self.assertEqual(
             schema["properties"]["contract_versions"]["properties"]["package"],
-            {"const": "0.3.4"},
+            {"enum": ["0.3.21", "0.3.20", "0.3.19", "0.3.17", "0.3.15", "0.3.14", "0.3.13", "0.3.12", "0.3.11", "0.3.8", "0.3.6", "0.3.4", "0.3.3", "0.3.2", "0.3.1"]},
         )
         self.assertEqual(
             schema["properties"]["state"]["enum"],
@@ -552,6 +552,22 @@ class McpBoundaryContractTests(unittest.TestCase):
             ],
         )
         self.assertIn("terminal_audit_record", schema["$defs"])
+        archive = schema["$defs"]["manual_archive_audit_record"]
+        self.assertEqual(archive["properties"]["audit_version"], {"const": 2})
+        self.assertFalse(archive["additionalProperties"])
+        self.assertEqual(
+            archive["properties"]["intent"]["allOf"][1]["properties"]["reconciliation"]["properties"]["status"],
+            {"const": "UNRESOLVED"},
+        )
+        self.assertEqual(set(archive["properties"]["manual_archive"]["properties"]["candidate"]["required"]),
+                         {"order_id", "client_order_id", "symbol", "status"})
+        reviewed = schema["$defs"]["reviewed_mutation_archive_audit_record"]
+        self.assertEqual(reviewed["properties"]["audit_version"], {"const": 3})
+        self.assertFalse(reviewed["additionalProperties"])
+        self.assertEqual(
+            set(reviewed["properties"]["manual_archive"]["properties"]["evidence"]["required"]),
+            {"kind", "digest"},
+        )
         self.assertEqual(
             schema["properties"]["reconciliation"]["properties"]["status"][
                 "enum"
@@ -1092,10 +1108,11 @@ class McpBoundaryContractTests(unittest.TestCase):
             version_path = compatibility.parent / "_version.py"
             server_path = mcp_root / "server.json"
             pyproject_path = mcp_root / "pyproject.toml"
+            package_version = contract["candidate_versions"]["package"]
 
             original = compatibility.read_text(encoding="utf-8")
             compatibility.write_text(
-                original.replace("'package': '0.3.4'", "'package': '9.9.9'", 1),
+                original.replace(f"'package': '{package_version}'", "'package': '9.9.9'", 1),
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ValueError, "runtime candidate versions"):
@@ -1105,14 +1122,14 @@ class McpBoundaryContractTests(unittest.TestCase):
             version_path.write_text("__version__ = '9.9.9'\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "_version.py"):
                 pair_validator.verify_pair(ROOT, mcp_root)
-            version_path.write_text("__version__ = '0.3.4'\n", encoding="utf-8")
+            version_path.write_text(f"__version__ = '{package_version}'\n", encoding="utf-8")
 
             server = json.loads(server_path.read_text(encoding="utf-8"))
             server["packages"][0]["version"] = "9.9.9"
             server_path.write_text(json.dumps(server), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "server.json package version"):
                 pair_validator.verify_pair(ROOT, mcp_root)
-            server["packages"][0]["version"] = "0.3.4"
+            server["packages"][0]["version"] = package_version
             server["repository"]["url"] = "https://github.com/example/fork"
             server_path.write_text(json.dumps(server), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "official repository"):
@@ -1239,6 +1256,19 @@ class McpBoundaryContractTests(unittest.TestCase):
 
         self.assertEqual(report["phase"], "artifact_pin")
         self.assertEqual(report["artifact_source_commit"], "f" * 40)
+
+    def test_artifact_pin_can_include_one_market_only_public_composition(self) -> None:
+        pair = load_pair_validator()
+        contract = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
+        mapping = json.loads(MAPPING_PATH.read_text(encoding="utf-8"))
+        profiles = mapping["verified_mcp_candidate"]["compatibility_profiles"]
+        public = dict(profiles[0], runtime_profile="default", trade_enabled=False, tool_count=13)
+        profiles.append(public)
+        pair.validate_artifact_pin_candidate(contract=contract, mapping=mapping)
+        for bad in (dict(public, tool_count=31), dict(public, trade_enabled=True)):
+            profiles[-1] = bad
+            with self.assertRaisesRegex(ValueError, "compatibility profile"):
+                pair.validate_artifact_pin_candidate(contract=contract, mapping=mapping)
 
     def test_cross_repo_pair_validator_normalizes_malformed_contract_errors(self) -> None:
         pair_validator = load_pair_validator()

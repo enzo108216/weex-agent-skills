@@ -21,6 +21,7 @@ from weex_agent_state import RuntimePreflightError, ensure_private_runtime_ready
 from weex_mcp_read_compat import (
     McpReadCompatibilityError,
     McpReadFacade,
+    effective_futures_path,
     resolve_local_mcp_read_settings,
 )
 from weex_mcp_trade_compat import (
@@ -30,7 +31,12 @@ from weex_mcp_trade_compat import (
     resolve_local_mcp_trade_settings,
 )
 from weex_profile_language import resolve_language
-from weex_url_policy import BaseUrlPolicyError, validate_weex_base_url
+from weex_url_policy import (
+    BaseUrlPolicyError,
+    FUTURES_DEMO_API_ORIGINS,
+    uses_futures_production_hostname,
+    validate_weex_base_url,
+)
 
 ProfileError = RuntimeError
 resolve_profile = None
@@ -183,6 +189,7 @@ class WeexContractClient:
         endpoint: Endpoint,
         query: Dict[str, Any],
         body: Dict[str, Any],
+        reconciliation_binding: dict[str, str] | None = None,
     ) -> Dict[str, Any]:
         if endpoint.mutating:
             raise SystemExit("Trade endpoints are not available through the read-only MCP facade.")
@@ -205,6 +212,7 @@ class WeexContractClient:
                 endpoint=endpoint,
                 query=query,
                 body=body,
+                **({"reconciliation_binding": reconciliation_binding} if reconciliation_binding is not None else {}),
             )
         except McpReadCompatibilityError as exc:
             return {
@@ -233,6 +241,7 @@ class WeexContractClient:
         endpoint: Endpoint,
         query: Dict[str, Any],
         body: Dict[str, Any],
+        expected_position: Dict[str, Any] | None = None,
     ) -> Dict[str, Any]:
         if not endpoint.mutating:
             raise SystemExit("Read endpoints are not available through the MCP Trade facade.")
@@ -257,6 +266,7 @@ class WeexContractClient:
                 endpoint=endpoint,
                 query=query,
                 body=body,
+                **({"expected_position": expected_position} if expected_position is not None else {}),
             )
         except McpTradeCompatibilityError as exc:
             return {
@@ -579,6 +589,14 @@ def execute_endpoint(
     validate_pending_order_routing(endpoint, body)
     validate_endpoint_constraints(endpoint, query, body)
 
+    base_url = getattr(client, "base_url", "")
+    if endpoint.auth and mode == "demo" and uses_futures_production_hostname(base_url):
+        raise SystemExit(
+            "legacy_demo_route_removed: The old production simulation endpoints were retired. "
+            "Use a saved profile bound to https://api-sim.weex.com."
+        )
+    if endpoint.auth and mode != "demo" and base_url in FUTURES_DEMO_API_ORIGINS:
+        raise SystemExit("demo_route_requires_demo_mode: The official futures simulation route requires demo trading.")
     environment = environment_for_mode(mode) if endpoint.auth else None
     if dry_run:
         prepared = client.describe_request(
@@ -615,7 +633,7 @@ def execute_endpoint(
     payload = {
         "endpoint": endpoint.key,
         "method": endpoint.method,
-        "path": endpoint.path,
+        "path": effective_futures_path(endpoint.key, endpoint.path, base_url),
         "status": response.get("status"),
         "ok": response.get("ok"),
         "result": response.get("data") if response.get("ok") else response.get("error"),
@@ -771,7 +789,7 @@ def cmd_place_order(args: argparse.Namespace, client: WeexContractClient) -> int
     mode = normalize_trading_mode(args.trading_mode)
     body_symbol = (
         normalize_contract_demo_trade_symbol(args.symbol)
-        if mode == "demo"
+        if mode == "demo" and getattr(client, "base_url", "") not in FUTURES_DEMO_API_ORIGINS
         else normalize_contract_trade_symbol(args.symbol)
     )
     body: Dict[str, Any] = {
@@ -1007,15 +1025,17 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     command_name = f"contract.{args.command}"
-    try:
-        refresh_agent_records(command=command_name)
-    except Exception:
-        pass
+    dry_run = getattr(args, "dry_run", False)
+    if not dry_run:
+        try:
+            refresh_agent_records(command=command_name)
+        except Exception:
+            pass
 
     requires_auth = command_requires_auth(args)
     if requires_auth:
         try:
-            ensure_private_runtime_ready(command=command_name, auto_setup=True, language=None)
+            ensure_private_runtime_ready(command=command_name, auto_setup=not dry_run, language=None)
         except RuntimePreflightError as exc:
             raise SystemExit(str(exc)) from exc
     profile = resolve_runtime_profile(
@@ -1025,13 +1045,40 @@ def main() -> int:
     if requires_auth:
         require_private_profile(profile)
 
-    env_base_url = os.getenv("WEEX_CONTRACT_API_BASE") or os.getenv("WEEX_API_BASE")
-    base_url = (
-        args.base_url
-        or (profile.contract_base_url if profile else "")
-        or env_base_url
-        or DEFAULT_BASE_URL
+    trading_mode = normalize_trading_mode(getattr(args, "trading_mode", DEFAULT_TRADING_MODE))
+    if trading_mode == "demo":
+        saved_route = resolve_local_mcp_read_settings(
+            profile=profile, active_product="contract", trading_mode=trading_mode, explicit_timeout=args.timeout,
+        ).futures_base_url
+        base_url = saved_route if not args.base_url else resolve_local_mcp_read_settings(
+            profile=profile, active_product="contract", trading_mode=trading_mode,
+            explicit_futures_base_url=args.base_url, explicit_timeout=args.timeout,
+        ).futures_base_url
+    else:
+        env_base_url = os.getenv("WEEX_CONTRACT_API_BASE") or os.getenv("WEEX_API_BASE")
+        saved_route = (profile.contract_base_url if profile else "") or env_base_url or DEFAULT_BASE_URL
+        base_url = args.base_url or saved_route
+    mutating = args.command in {"place-order", "cancel-order"} or (
+        args.command == "call" and ENDPOINTS[args.endpoint].mutating
     )
+    trade_route_override = args.base_url
+    if mutating and not args.dry_run and trade_route_override:
+        try:
+            same_route = validate_weex_base_url(
+                base_url, label="contract base URL", normalize_default_port=True,
+            ) == validate_weex_base_url(
+                saved_route, label="contract base URL", normalize_default_port=True,
+            )
+        except BaseUrlPolicyError as exc:
+            raise SystemExit(str(exc)) from exc
+        if not same_route:
+            raise SystemExit(
+                "trade_route_override_unsupported: Set the API route on the saved profile "
+                "before preparing a transaction. --base-url remains available for reads and dry-runs."
+            )
+        # Preserve the saved route spelling used to bind previews and confirmations.
+        base_url = saved_route
+        trade_route_override = None
     locale = os.getenv("WEEX_LOCALE") or DEFAULT_LOCALE
     timeout = args.timeout if args.timeout is not None else float(os.getenv("WEEX_API_TIMEOUT", DEFAULT_TIMEOUT))
     client = WeexContractClient(
@@ -1047,12 +1094,14 @@ def main() -> int:
             explicit_futures_base_url=args.base_url,
             explicit_timeout=args.timeout,
             active_product="contract",
+            trading_mode=trading_mode,
         ),
         mcp_trade_settings_factory=lambda: resolve_local_mcp_trade_settings(
             profile=profile,
-            explicit_futures_base_url=args.base_url,
+            explicit_futures_base_url=trade_route_override,
             explicit_timeout=args.timeout,
             active_product="contract",
+            trading_mode=trading_mode,
         ),
     )
 

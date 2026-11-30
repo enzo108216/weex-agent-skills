@@ -7,9 +7,10 @@ import hmac
 import importlib.util
 import json
 import sys
+import tempfile
 import unittest
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest import mock
 
@@ -62,7 +63,7 @@ def canonical_digest(value: object) -> str:
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
 
-def tool_catalog(*, trade_enabled: bool) -> list[dict[str, object]]:
+def tool_catalog(*, trade_enabled: bool, extra_trade_tools: tuple[str, ...] = ()) -> list[dict[str, object]]:
     output_schema = {
         "type": "object",
         "required": ["ok"],
@@ -97,10 +98,10 @@ def tool_catalog(*, trade_enabled: bool) -> list[dict[str, object]]:
                 },
             }
         )
-    if trade_enabled:
+    for name in (("trade_place_order", *extra_trade_tools) if trade_enabled else ()):
         tools.append(
             {
-                "name": "trade_place_order",
+                "name": name,
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": False,
@@ -360,10 +361,12 @@ class FakePrepared:
         tool_name: str,
         route_fingerprint: str,
         credential_fingerprint: str,
+        expires_at: int = 1_000,
     ):
         self.tool_name = tool_name
         self.route_fingerprint = route_fingerprint
         self.credential_fingerprint = credential_fingerprint
+        self.expires_at = expires_at
 
     def to_dict(self):
         return {
@@ -373,7 +376,7 @@ class FakePrepared:
             "execution_binding_digest": "sha256:" + "e" * 64,
             "route_fingerprint": self.route_fingerprint,
             "credential_fingerprint": self.credential_fingerprint,
-            "expires_at": 1_000,
+            "expires_at": self.expires_at,
         }
 
 
@@ -397,10 +400,12 @@ class FakeService:
 
     def prepare_mutation(self, *, tool_name, arguments, invocation_context):
         self.prepares.append((tool_name, copy.deepcopy(arguments), invocation_context))
+        cutoff = invocation_context.credential_binding.valid_until
         return FakePrepared(
             tool_name=tool_name,
             route_fingerprint=invocation_context.account_binding.route_fingerprint,
             credential_fingerprint=invocation_context.credential_binding.credential_fingerprint,
+            expires_at=min(1_000, cutoff) if cutoff is not None else 1_000,
         )
 
     def recover_mutation(
@@ -496,7 +501,7 @@ def fake_runtime(service: FakeService, *, package_version: str = "0.3.4"):
                 **(
                     {
                         "ACCESS-KEY": "***",
-                        "ACCESS-PASSPHRASE": "***",
+                        "ACCESS-PASSPHRASE": "[REDACTED]" if name.startswith("account_") else "***",
                         "ACCESS-TIMESTAMP": "<generated-at-send>",
                         "ACCESS-SIGN": "***",
                     }
@@ -570,8 +575,11 @@ class GatewayFixture(unittest.TestCase):
         effective_futures_base_url: str = "https://api-contract.weex.com",
         timeout_seconds: float = 15.0,
         request_locale: str = "en-US",
+        extra_trade_tools: tuple[str, ...] = (),
     ):
-        tools_by_mode = {flag: tool_catalog(trade_enabled=flag) for flag in (False, True)}
+        tools_by_mode = {
+            flag: tool_catalog(trade_enabled=flag, extra_trade_tools=extra_trade_tools) for flag in (False, True)
+        }
         manifests = {flag: build_manifest(tools_by_mode[flag], trade_enabled=flag) for flag in (False, True)}
         statics = {flag: build_static_manifest(tools_by_mode[flag]) for flag in (False, True)}
         active_tools = tools_by_mode[trade_enabled]
@@ -623,7 +631,7 @@ class VaultSecretProviderTests(GatewayFixture):
             runtime=runtime,
         ), runtime
 
-    def context(self, runtime, *, profile_id: str = "profile-a", capabilities=None):
+    def context(self, runtime, *, profile_id: str = "profile-a", capabilities=None, valid_until=None):
         provider, _ = self.make_provider(profile_id=profile_id)
         fingerprint = provider._current_credential_fingerprint()
         capabilities = frozenset(capabilities or {"account.spot.get_balance"})
@@ -640,7 +648,7 @@ class VaultSecretProviderTests(GatewayFixture):
                 fingerprint,
                 capabilities,
                 {"accountDetails": "unverified"},
-                None,
+                valid_until,
             ),
             execution_grant=None,
             correlation=runtime.CorrelationContext("request", "session"),
@@ -707,6 +715,15 @@ class VaultSecretProviderTests(GatewayFixture):
                         required_capabilities=frozenset({"account.spot.get_balance"}),
                     )
                 self.assertLessEqual(len(self.credential_loads) - before, 1)
+
+    def test_provider_respects_the_invocation_credential_cutoff(self) -> None:
+        provider, runtime = self.make_provider()
+        context = self.context(runtime, valid_until=900)
+        resolved = provider.resolve(
+            invocation_context=context,
+            required_capabilities=frozenset({"account.spot.get_balance"}),
+        )
+        self.assertEqual(resolved.valid_until, 900)
 
     def test_provider_reloads_credentials_and_rotation_changes_fingerprint(self) -> None:
         provider, _runtime = self.make_provider()
@@ -782,6 +799,15 @@ class LocalMcpGatewayTests(GatewayFixture):
             self.make_gateway(trade_enabled=True, profile_id=None)
         self.assertEqual(trade_gateway.exception.code, "profile_required")
 
+    def test_private_credential_loader_failure_is_safe_and_never_dispatches(self) -> None:
+        with mock.patch.object(self, "credential_loader", side_effect=RuntimeError("private fixture marker")):
+            gateway, service = self.make_gateway(trade_enabled=False)
+            with self.assertRaises(self.gateway_module.McpGatewayError) as caught:
+                gateway.call_typed_tool("partner_verify_referrals", {"user_ids": ["10001"]})
+        self.assertEqual(caught.exception.code, "credential_resolution_failed")
+        self.assertNotIn("private fixture marker", str(caught.exception))
+        self.assertFalse(any(method == "tools/call" for method, _, _ in service.calls))
+
     def test_private_call_uses_context_and_never_injects_credential_argument(self) -> None:
         gateway, service = self.make_gateway(trade_enabled=False)
 
@@ -810,6 +836,96 @@ class LocalMcpGatewayTests(GatewayFixture):
         self.assertEqual(context.account_binding.profile_id, "profile-a")
         self.assertIsNone(result["transport_meta"])
 
+    def test_pinned_account_receipt_is_checked_before_dispatching_a_private_read(self) -> None:
+        gateway, service = self.make_gateway(trade_enabled=False)
+        # Model a dedicated read Gateway whose pin was set for another account.
+        gateway._bound_read_account = "sha256:" + "0" * 64
+
+        with self.assertRaises(self.gateway_module.McpGatewayError) as caught:
+            gateway.call_typed_tool("account_get_balance", {"market": "spot"})
+
+        self.assertEqual(caught.exception.code, "reconciliation_binding_mismatch")
+        self.assertFalse(any(method == "tools/call" for method, _, _ in service.calls))
+
+    def test_historical_read_signs_only_with_the_original_account_and_route(self) -> None:
+        gateway, service = self.make_gateway(trade_enabled=False)
+        name, arguments = "account_get_balance", {"market": "spot"}
+        gateway.call_typed_tool(name, arguments)
+        _, _, original = service.calls[-1]
+        binding = {
+            "route_fingerprint": original.account_binding.route_fingerprint,
+            "credential_fingerprint": original.credential_binding.credential_fingerprint,
+        }
+        signed_keys = []
+
+        def sign_read(request, context):
+            resolved = service.secret_provider.resolve(
+                invocation_context=context,
+                required_capabilities=frozenset({"account.spot.get_balance", "accountDetails"}),
+            )
+            signed_keys.append(resolved.api_key)
+            return {"jsonrpc": "2.0", "id": request["id"],
+                    "result": {"structuredContent": {"ok": True, "data": {}}, "isError": False}}
+
+        service.tool_handler = sign_read
+        result = gateway.call_typed_tool(name, arguments, reconciliation_binding=binding)
+        self.assertFalse(result["is_error"])
+        self.assertEqual(signed_keys, ["AK_ONE"])
+        self.assertEqual(service.calls[-1][1]["params"]["arguments"], arguments)
+
+        for mismatch in ("route", "credential"):
+            with self.subTest(mismatch=mismatch):
+                service.calls.clear()
+                if mismatch == "credential":
+                    self.credentials = SimpleNamespace(api_key="AK_TWO", api_secret="SK_TWO", api_passphrase="PP_TWO")
+                supplied = {**binding, "route_fingerprint": "sha256:" + "0" * 64} if mismatch == "route" else binding
+                with self.assertRaises(self.gateway_module.McpGatewayError) as caught:
+                    gateway.call_typed_tool(name, arguments, reconciliation_binding=supplied)
+                self.assertEqual(caught.exception.code, "reconciliation_binding_mismatch")
+                self.assertFalse(any(method == "tools/call" for method, _, _ in service.calls))
+        self.assertEqual(signed_keys, ["AK_ONE"])
+
+    def test_historical_account_read_uses_a_matching_previous_contract_binding(self) -> None:
+        for previous_digest in (
+            "sha256:50ab356f9111213320c8f0dd140c2a494bc0611d88c39dff390bdec8d61e8c58",
+            "sha256:3c84f0c2017dc6f6b2a42b235463489fe10ca07a808330ea1d6c25b832214c09",
+            "sha256:fb84785970590dfd5d0f2bb5dc99dbf8f2de5f14a72afd94abd84d4a5b2ee347",
+        ):
+            with self.subTest(previous_digest=previous_digest):
+                self._assert_historical_account_read(previous_digest)
+
+    def _assert_historical_account_read(self, previous_digest: str) -> None:
+        gateway, active_service = self.make_gateway(trade_enabled=False)
+        previous = gateway._context(execution_grant=None, request_id="stored", previous_reconciliation=previous_digest)
+        binding = {
+            "route_fingerprint": previous.account_binding.route_fingerprint,
+            "credential_fingerprint": previous.credential_binding.credential_fingerprint,
+        }
+        signed = []
+
+        def build_read_service(*, settings, secret_provider):
+            self.assertFalse(settings.trade_enabled)
+            self.assertIsNot(secret_provider, active_service.secret_provider)
+
+            def read(request, *, context):
+                resolved = secret_provider.resolve(
+                    invocation_context=context,
+                    required_capabilities=frozenset({"account.spot.get_balance", "accountDetails"}),
+                )
+                self.assertIsNone(context.execution_grant)
+                self.assertEqual(resolved.fingerprint, binding["credential_fingerprint"])
+                signed.append(resolved.api_key)
+                return {"jsonrpc": "2.0", "id": request["id"],
+                        "result": {"structuredContent": {"ok": True, "data": {}}, "isError": False}}
+
+            return SimpleNamespace(handle_jsonrpc=read)
+
+        with mock.patch.object(gateway._runtime, "build_local_user_service", side_effect=build_read_service):
+            result = gateway.call_typed_tool("account_get_balance", {"market": "spot"}, reconciliation_binding=binding)
+        self.assertFalse(result["is_error"])
+        self.assertEqual(signed, ["AK_ONE"])
+        self.assertFalse(any(method == "tools/call" for method, _, _ in active_service.calls))
+
     def test_binding_key_rotation_rejects_private_call_before_tool_dispatch(self) -> None:
         gateway, service = self.make_gateway(trade_enabled=False)
         self.binding_status["fp_sha256"] = "0" * 16
@@ -818,6 +934,17 @@ class LocalMcpGatewayTests(GatewayFixture):
             gateway.call_typed_tool("account_get_balance", {"market": "spot"})
         self.assertEqual(caught.exception.code, "binding_key_changed")
         self.assertEqual(len(service.calls), before + 2)  # fresh discover/list only
+
+    def test_pinned_partner_read_rejects_a_replaced_credential_before_tool_dispatch(self) -> None:
+        gateway, service = self.make_gateway(trade_enabled=False)
+        gateway.bind_read_account(None)
+        self.credentials = SimpleNamespace(api_key="AK_TWO", api_secret="SK_TWO", api_passphrase="PP_TWO")
+
+        with self.assertRaises(self.gateway_module.McpGatewayError) as caught:
+            gateway.call_typed_tool("partner_verify_referrals", {"user_ids": ["10001"]})
+
+        self.assertEqual(caught.exception.code, "reconciliation_binding_mismatch")
+        self.assertFalse(any(method == "tools/call" for method, _, _ in service.calls))
 
     def test_caller_credential_and_routing_fields_are_rejected_before_preflight(self) -> None:
         gateway, service = self.make_gateway(trade_enabled=False)
@@ -843,6 +970,54 @@ class LocalMcpGatewayTests(GatewayFixture):
         _name, arguments, context = service.prepares[-1]
         self.assertEqual(arguments["client_order_id"], "client-1")
         self.assertIsNone(context.execution_grant)
+
+    def test_monitor_account_receipt_blocks_prepare_after_credential_rotation(self) -> None:
+        gateway, service = self.make_gateway(trade_enabled=True)
+        name = "trade_place_order"
+        arguments = {"market": "spot", "symbol": "BTCUSDT", "client_order_id": "client-1"}
+        prepared = gateway.prepare_mutation(name, arguments)
+        receipt = self.gateway_module.local_account_binding_digest(
+            profile_id="profile-a", route_fingerprint=prepared["route_fingerprint"],
+            credential_fingerprint=prepared["credential_fingerprint"],
+        )
+        service.prepares.clear()
+        self.credentials = SimpleNamespace(api_key="AK_TWO", api_secret="SK_TWO", api_passphrase="PP_TWO")
+
+        try:
+            with self.assertRaises(self.gateway_module.McpGatewayError) as caught:
+                gateway.prepare_mutation(name, arguments, expected_account_binding=receipt)
+        except TypeError as exc:
+            self.fail(f"prepare cannot check the original account receipt: {exc}")
+
+        self.assertEqual(caught.exception.code, "reconciliation_binding_mismatch")
+        self.assertEqual(service.prepares, [])
+
+    def test_monitor_preparation_caps_the_grant_at_the_verified_account_deadline(self) -> None:
+        gateway, service = self.make_gateway(trade_enabled=True)
+        tool_name = "trade_place_order"
+        arguments = {
+            "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "client_order_id": "client-1",
+        }
+        ordinary = gateway.prepare_mutation(tool_name, arguments)
+        receipt = self.gateway_module.local_account_binding_digest(
+            profile_id="profile-a", route_fingerprint=ordinary["route_fingerprint"],
+            credential_fingerprint=ordinary["credential_fingerprint"],
+        )
+        for cutoff, expected_expiry in ((900, 900), (1_500, 1_000)):
+            with self.subTest(cutoff=cutoff):
+                prepared = gateway.prepare_mutation(
+                    tool_name, arguments, expected_account_binding=receipt, monitor_deadline_ms=cutoff,
+                )
+                _, wire_arguments, context = service.prepares[-1]
+                self.assertEqual(wire_arguments, arguments)
+                self.assertEqual(context.credential_binding.valid_until, cutoff)
+                self.assertEqual(prepared["expires_at"], expected_expiry)
+                grant = gateway.build_execution_grant(prepared, grant_id="grant-1", issued_at=100)
+                self.assertEqual(grant.expires_at, expected_expiry)
+        service.prepares.clear()
+        with self.assertRaises(self.gateway_module.McpGatewayError):
+            gateway.prepare_mutation(tool_name, arguments, monitor_deadline_ms=900)
+        self.assertEqual(service.prepares, [])
 
     def test_build_execution_grant_uses_trusted_context_without_claim_or_persist(self) -> None:
         consumer = GrantConsumerSpy()
@@ -1011,6 +1186,7 @@ class LocalMcpGatewayTests(GatewayFixture):
         arguments = private.call_args.kwargs
         self.assertEqual(arguments["prepared_mutation"], prepared)
         self.assertIsNone(arguments["invocation_context"].execution_grant)
+        self.assertIsNone(arguments["invocation_context"].credential_binding.valid_until)
         self.assertEqual(arguments["now_ms"], 300)
         self.assertEqual(result, {
             "status": "RESOLVED_ACCEPTED",
@@ -1023,8 +1199,176 @@ class LocalMcpGatewayTests(GatewayFixture):
         with self.assertRaises(self.gateway_module.McpGatewayError):
             gateway.reconcile_mutation(prepared, now_ms=300)
 
+    def test_reconciliation_projects_only_the_bound_manual_archive_candidate(self) -> None:
+        gateway, service = self.make_gateway(trade_enabled=True, grant_consumer=object())
+        prepared = gateway.prepare_mutation("trade_place_order", {
+            "market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "client_order_id": "client-1",
+        })
+        prepared["canonical_arguments"] = {
+            "market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "client_order_id": "client-1",
+        }
+        candidate = {"order_id": "123", "client_order_id": "client-1", "symbol": "BTCUSDT", "status": "FILLED"}
+        observation = {**candidate, "market": "spot", "trading_mode": "live", "raw": {"opaque": "private"}}
+        evidence = {
+            "kind": "query", "strategy": "query_exact_identity", "read_tool": "account_get_orders",
+            "matched": True, "search_complete": True, "error_code": "identity_ambiguous", "observation": observation,
+        }
+        payload = {
+            "tool_name": "trade_place_order", "prepared_artifact_digest": prepared["prepared_artifact_digest"],
+            "status": "UNRESOLVED", "result": None, "observed_at": 300,
+            "evidence": evidence, "evidence_digest": "sha256:" + "9" * 64,
+        }
+        service.reconcile_mutation = mock.Mock(return_value=SimpleNamespace(to_dict=lambda: payload))
+        result = gateway.reconcile_mutation(prepared, now_ms=300)
+        self.assertEqual(result["archive_candidate"], candidate)
+        self.assertNotIn("evidence", result)
+        self.assertNotIn("opaque", json.dumps(result))
+        for bad in (
+            {"matched": False}, {"search_complete": False}, {"error_code": "identity_not_found"},
+            {"observation": {**observation, "client_order_id": "client-2"}},
+            {"observation": {**observation, "trading_mode": "demo"}},
+            {"observation": {**observation, "order_id": "0"}},
+        ):
+            with self.subTest(fields=tuple(bad)):
+                payload["evidence"] = {**evidence, **bad}
+                self.assertNotIn("archive_candidate", gateway.reconcile_mutation(prepared, now_ms=300))
+
+    def test_nonsingle_archive_projects_only_bound_stable_evidence(self) -> None:
+        gateway, service = self.make_gateway(
+            trade_enabled=True, grant_consumer=object(), extra_trade_tools=("trade_cancel_open_orders",),
+        )
+        prepared = gateway.prepare_mutation("trade_cancel_open_orders", {
+            "market": "spot", "trading_mode": "live", "scope": "symbol", "symbol": "BTCUSDT",
+        })
+        selector = {"market": "spot", "scope": "symbol", "order_kind": "normal", "symbol": "BTCUSDT"}
+        identity = {"scope": "symbol", "order_kind": "normal"}
+        prepared["reconciliation_template"] = {
+            "strategy": "manual_review", "reason": "dynamic_execution_set",
+            "selector": selector, "identity": identity, "completeness": "unprovable",
+        }
+        evidence = {
+            "kind": "manual", "reason": "dynamic_execution_set",
+            "selector": selector, "identity": identity, "completeness": "unprovable",
+        }
+        payload = {
+            "tool_name": "trade_cancel_open_orders", "prepared_artifact_digest": prepared["prepared_artifact_digest"],
+            "status": "MANUAL_REVIEW_REQUIRED", "result": None, "observed_at": 300,
+            "evidence": evidence, "evidence_digest": "sha256:" + "9" * 64,
+        }
+        service.reconcile_mutation = mock.Mock(return_value=SimpleNamespace(to_dict=lambda: payload))
+
+        result = gateway.reconcile_mutation(prepared, now_ms=300)
+        archive_evidence = result["archive_evidence"]
+        self.assertEqual(set(archive_evidence), {"kind", "digest"})
+        self.assertEqual(archive_evidence["kind"], "manual")
+        self.assertRegex(archive_evidence["digest"], r"^sha256:[0-9a-f]{64}$")
+        self.assertNotIn("BTCUSDT", json.dumps(result))
+        payload.update(observed_at=301, evidence_digest="sha256:" + "8" * 64)
+        self.assertEqual(gateway.reconcile_mutation(prepared, now_ms=301)["archive_evidence"], archive_evidence)
+
+        for bad in (
+            {"reason": "unrecognized"}, {"identity": {"symbol": "ETHUSDT"}},
+            {"selector": None}, {"raw": "private"},
+        ):
+            with self.subTest(fields=tuple(bad)):
+                payload["evidence"] = {**evidence, **bad}
+                self.assertNotIn("archive_evidence", gateway.reconcile_mutation(prepared, now_ms=301))
+        payload["evidence"] = evidence
+        for field in ("route_fingerprint", "credential_fingerprint"):
+            with self.subTest(field=field), self.assertRaises(self.gateway_module.McpGatewayError):
+                gateway.reconcile_mutation({**prepared, field: "different-binding"}, now_ms=301)
+        self.assertFalse(any(method == "tools/call" for method, *_ in service.calls))
+
+    def test_nonsingle_archive_blocks_failed_or_malformed_reads(self) -> None:
+        gateway, service = self.make_gateway(
+            trade_enabled=True, grant_consumer=object(), extra_trade_tools=("trade_cancel_order",),
+        )
+        prepared = gateway.prepare_mutation("trade_cancel_order", {
+            "market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "order_id": "123",
+        })
+        template = {
+            "strategy": "query_exact_identity", "read_tool": "account_get_orders",
+            "identity": {"order_id": "123", "symbol": "BTCUSDT"}, "completeness": "state_based",
+        }
+        prepared["reconciliation_template"] = {**template, "arguments": {}, "expected": {}}
+        evidence = {
+            "kind": "query", **template, "matched": False, "search_complete": True,
+            "observation": None, "error_code": "identity_not_found",
+        }
+        payload = {
+            "tool_name": "trade_cancel_order", "prepared_artifact_digest": prepared["prepared_artifact_digest"],
+            "status": "UNRESOLVED", "result": None, "observed_at": 300,
+            "evidence": evidence, "evidence_digest": "sha256:" + "9" * 64,
+        }
+        service.reconcile_mutation = mock.Mock(return_value=SimpleNamespace(to_dict=lambda: payload))
+        self.assertEqual(gateway.reconcile_mutation(prepared, now_ms=300)["archive_evidence"]["kind"], "query")
+        for bad in (
+            {"error_code": "read_failed"}, {"error_code": "invalid_response"},
+            {"search_complete": False}, {"matched": 1}, {"observation": {"raw": "private"}},
+            {"identity": {"order_id": "456"}}, {"read_tool": "trade_cancel_order"},
+        ):
+            with self.subTest(fields=tuple(bad)):
+                payload["evidence"] = {**evidence, **bad}
+                self.assertNotIn("archive_evidence", gateway.reconcile_mutation(prepared, now_ms=300))
+
+    def test_nonsingle_archive_requires_evidence_for_every_batch_item(self) -> None:
+        tool = "trade_place_batch_orders"
+        gateway, service = self.make_gateway(
+            trade_enabled=True, grant_consumer=object(), extra_trade_tools=(tool,),
+        )
+        market_binding = {"market": "spot", "trading_mode": "live"}
+        orders = [
+            {"symbol": "BTCUSDT", "client_order_id": f"batch-client-{index}",
+             "side": "BUY", "order_type": "MARKET", "quantity": "1"}
+            for index in range(2)
+        ]
+        prepared = gateway.prepare_mutation(tool, {**market_binding, "orders": orders})
+        expected_items, result_items = [], []
+        for index, order in enumerate(orders):
+            identity = {"client_order_id": order["client_order_id"]}
+            fields = {"symbol": order["symbol"], **identity}
+            query = {
+                "strategy": "query_exact_identity", "read_tool": "account_get_orders",
+                "identity": identity, "completeness": "deterministic",
+            }
+            item = {"index": index, "identity": identity}
+            expected_items.append({
+                **item, "reconciliation": {**query, "arguments": {**market_binding, **fields}, "expected": fields},
+            })
+            result_items.append({
+                **item, "query": {
+                    "kind": "query", **query, "matched": index == 0, "search_complete": True,
+                    "observation": {**market_binding, **fields, "order_id": "123", "status": "NEW"} if index == 0 else None,
+                    "error_code": "identity_ambiguous" if index == 0 else "identity_not_found",
+                },
+            })
+        prepared.update(
+            **market_binding, reconciliation_template={"strategy": "per_item", "completeness": "partial", "items": expected_items},
+        )
+        payload = {
+            "tool_name": tool, "prepared_artifact_digest": prepared["prepared_artifact_digest"],
+            "status": "UNRESOLVED", "result": None, "observed_at": 300,
+            "evidence": {"kind": "per_item", "completeness": "partial", "items": result_items},
+            "evidence_digest": "sha256:" + "9" * 64,
+        }
+        service.reconcile_mutation = mock.Mock(return_value=SimpleNamespace(to_dict=lambda: payload))
+
+        result = gateway.reconcile_mutation(prepared, now_ms=300)
+        self.assertEqual(result["archive_evidence"]["kind"], "per_item")
+        self.assertRegex(result["archive_evidence"]["digest"], r"^sha256:[0-9a-f]{64}$")
+        self.assertNotIn("batch-client-", json.dumps(result))
+
+        result_items[1]["query"].update(search_complete=False, error_code="read_failed")
+        failed = gateway.reconcile_mutation(prepared, now_ms=300)
+        self.assertEqual(failed["status"], "UNRESOLVED")
+        self.assertNotIn("archive_evidence", failed)
+
     def test_previous_candidate_reconciliation_uses_isolated_read_binding(self) -> None:
         for previous_contract in (
+            "sha256:50ab356f9111213320c8f0dd140c2a494bc0611d88c39dff390bdec8d61e8c58",
+            "sha256:3c84f0c2017dc6f6b2a42b235463489fe10ca07a808330ea1d6c25b832214c09",
+            "sha256:1c17878863b52b5485486af96a6d15f47e10e93d1ffdfab7941598833412ca5d",
+            "sha256:0a3c33d12f3c793fa80a042168a3f991e442b1f9f664a3efcb1a5e0da0ce9deb",
             "sha256:a6762cafe7b9338b658252e6048582c2be8fca0bc1b5c730223ff807868be9b9",
             "sha256:a08c5997ab1ef4698ad1bd37ff89378fedf340600dde668d0f9fc5fc256b7b10",
         ):
@@ -1123,6 +1467,7 @@ class LocalMcpGatewayTests(GatewayFixture):
         _method, request, context = service.calls[-1]
         self.assertNotIn("execution_grant", request["params"]["arguments"])
         self.assertIs(context.execution_grant, grant)
+        self.assertEqual(context.credential_binding.valid_until, grant.expires_at)
 
     def test_fixed_wrapper_preserves_top_level_transport_meta_and_null_absence(self) -> None:
         gateway, service = self.make_gateway(trade_enabled=False)
@@ -1405,32 +1750,51 @@ class LocalMcpGatewayTests(GatewayFixture):
         self.assertEqual(runtime_error.exception.code, "mcp_runtime_incompatible")
         self.assertNotIn("SK_LEAK", str(runtime_error.exception))
 
+    def test_legacy_path_prefix_blocks_mcp_before_import_or_credentials(self) -> None:
+        module = self.gateway_module
+        runtime = mock.Mock(side_effect=AssertionError("must reject the route before loading MCP"))
+        common = {
+            "effective_spot_base_url": "https://api-spot.weex.com/proxy",
+            "effective_futures_base_url": "https://api-contract.weex.com:443",
+            "trade_enabled": False,
+            "timeout_seconds": 5.0,
+            "runtime_loader": runtime,
+        }
+        for call in (
+            lambda: module.LocalMcpGateway(profile_id=None, **common),
+            lambda: module.describe_local_mcp_request(name="market_ping", arguments={}, **common),
+        ):
+            with self.subTest(call=call), self.assertRaises(module.McpGatewayError) as caught:
+                call()
+            self.assertEqual(caught.exception.code, "mcp_route_prefix_unsupported")
+            self.assertIn("saved profile", str(caught.exception))
+            self.assertNotIn("/proxy", str(caught.exception))
+        runtime.assert_not_called()
+
     def test_default_runtime_loader_requires_v2_public_api(self) -> None:
         module = self.gateway_module
         with mock.patch.object(
             module.metadata,
-            "version",
+            "distribution",
             side_effect=module.metadata.PackageNotFoundError,
         ):
             with self.assertRaises(module.McpGatewayError) as missing:
                 module._load_default_runtime("0.3.4")
         self.assertEqual(missing.exception.code, "mcp_package_missing")
 
-        with mock.patch.object(module.metadata, "version", return_value="0.2.0"):
+        with mock.patch.object(module.metadata, "distribution", return_value=SimpleNamespace(version="0.2.0")):
             with self.assertRaises(module.McpGatewayError) as mismatch:
                 module._load_default_runtime("0.3.4")
         self.assertEqual(mismatch.exception.code, "mcp_version_mismatch")
 
         with (
-            mock.patch.object(module.metadata, "version", return_value="0.3.4"),
-            mock.patch.object(
-                module.importlib,
-                "import_module",
-            ) as importer,
+            mock.patch.object(module, "_require_runtime_package", return_value=Path("/fixture/weex_mcp")),
+            mock.patch.object(module, "_import_runtime_module") as importer,
         ):
             modules = {
                 "weex_mcp.local": SimpleNamespace(build_local_user_service=object(), describe_request=object()),
                 "weex_mcp.settings": SimpleNamespace(Settings=object()),
+                "weex_mcp.service": SimpleNamespace(build_default_service=object()),
                 "weex_mcp.invocation_context": SimpleNamespace(
                     VerifiedPrincipal=object(),
                     AccountBinding=object(),
@@ -1444,14 +1808,153 @@ class LocalMcpGatewayTests(GatewayFixture):
                 ),
                 "weex_mcp.execution_authorization": SimpleNamespace(ExecutionGrant=object()),
             }
-            importer.side_effect = lambda name: modules[name]
+            importer.side_effect = lambda _package, name: modules[name]
             runtime = module._load_default_runtime("0.3.4")
         self.assertIs(
             runtime.AuthenticatedInvocationContext,
             modules["weex_mcp.invocation_context"].AuthenticatedInvocationContext,
         )
-        imported = {call.args[0] for call in importer.call_args_list}
+        imported = {call.args[1] for call in importer.call_args_list}
         self.assertNotIn("weex_mcp.tenant_context", imported)
+
+    def test_runtime_loaders_reject_shadow_package_before_import(self) -> None:
+        module = self.gateway_module
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            installed = root / "site-packages/weex_mcp"
+            shadow = root / "shadow/weex_mcp"
+            for package in (installed, shadow):
+                package.mkdir(parents=True)
+                (package / "__init__.py").write_text("", encoding="utf-8")
+            distribution = SimpleNamespace(
+                version="0.3.4",
+                files=[PurePosixPath("weex_mcp/__init__.py")],
+                locate_file=lambda path: installed.parent / path,
+            )
+            with (
+                mock.patch.object(module.metadata, "distribution", return_value=distribution),
+                mock.patch.object(module.importlib.util, "find_spec", return_value=SimpleNamespace(
+                    origin=str(shadow / "__init__.py"), submodule_search_locations=[str(shadow)]
+                )) as find_spec,
+                mock.patch.object(module.importlib, "import_module") as import_module,
+            ):
+                for load in (
+                    lambda: module._load_default_runtime("0.3.4"),
+                    lambda: module.load_persisted_grant_models(expected_version="0.3.4"),
+                ):
+                    with self.subTest(loader=load), self.assertRaises(module.McpGatewayError) as error:
+                        load()
+                    self.assertEqual(error.exception.code, "mcp_runtime_incompatible")
+            self.assertEqual(find_spec.call_args_list, [mock.call("weex_mcp")] * 2)
+            import_module.assert_not_called()
+
+    def test_runtime_rejects_same_version_changed_source_before_import(self) -> None:
+        module = self.gateway_module
+        with tempfile.TemporaryDirectory() as folder:
+            site = Path(folder)
+            source = "weex_mcp/__init__.py"
+            meta = "weex_mcp-0.3.4.dist-info/METADATA"
+            trusted = {source: b"expected source", meta: b"trusted metadata"}
+            for name, value in trusted.items():
+                (site / name).parent.mkdir(exist_ok=True)
+                (site / name).write_bytes(value)
+            distribution = SimpleNamespace(
+                version="0.3.4", files=[PurePosixPath(name) for name in trusted],
+                locate_file=lambda path: site / path,
+            )
+            mapping = {"verified_mcp_candidate": {
+                "package_version": "0.3.4",
+                "installed_files_sha256": {name: hashlib.sha256(data).hexdigest() for name, data in trusted.items()},
+            }}
+            with (
+                mock.patch.object(module.metadata, "distribution", return_value=distribution),
+                mock.patch.object(module, "_load_default_mapping", return_value=mapping),
+                mock.patch.object(module.importlib.util, "find_spec", return_value=SimpleNamespace(
+                    origin=str(site / source), submodule_search_locations=[str(site / "weex_mcp")],
+                )),
+                mock.patch.object(module.importlib, "import_module") as importer,
+                mock.patch.object(module, "sys", SimpleNamespace(modules={}, meta_path=[])),
+            ):
+                self.assertEqual(module._require_runtime_package("0.3.4"), (site / "weex_mcp").resolve())
+                (site / source).write_bytes(b"different same-version source")
+                for load in (
+                    lambda: module._load_default_runtime("0.3.4"),
+                    lambda: module.load_persisted_grant_models(expected_version="0.3.4"),
+                ):
+                    with self.subTest(load=load), self.assertRaises(module.McpGatewayError) as caught:
+                        load()
+                    self.assertEqual(caught.exception.code, "mcp_artifact_mismatch")
+                importer.assert_not_called()
+
+    def test_verified_runtime_does_not_use_default_code_loader_for_mcp(self) -> None:
+        import subprocess
+
+        expected = json.loads((MODULE_PATH.parent.parent / "references/mcp-capability-mapping.json").read_text())[
+            "verified_mcp_candidate"
+        ]["package_version"]
+        code = '''
+import importlib
+import importlib.machinery
+import importlib.metadata
+import sys
+sys.path.insert(0, sys.argv[2])
+import weex_mcp_gateway as gateway
+
+try:
+    installed = importlib.metadata.version("weex-mcp")
+except importlib.metadata.PackageNotFoundError:
+    raise SystemExit(77)
+if installed != sys.argv[1]:
+    raise SystemExit(77)
+normal_get_code = importlib.machinery.SourceFileLoader.get_code
+def guard_default_loader(loader, name):
+    if name == "weex_mcp" or name.startswith("weex_mcp."):
+        raise AssertionError("verified MCP must not use the default code cache loader")
+    return normal_get_code(loader, name)
+importlib.machinery.SourceFileLoader.get_code = guard_default_loader
+gateway._load_default_runtime(sys.argv[1])
+importlib.import_module("weex_mcp.stdio_server")
+'''
+        result = subprocess.run(
+            [sys.executable, "-c", code, expected, str(MODULE_PATH.parent)],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 77:
+            self.skipTest("The pinned MCP wheel is not installed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_runtime_loaders_classify_damaged_installation(self) -> None:
+        module = self.gateway_module
+
+        class BrokenDistribution:
+            @property
+            def version(self):
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "fixture-only diagnostic")
+
+        with (
+            mock.patch.object(module.metadata, "distribution", return_value=BrokenDistribution()),
+            mock.patch.object(module.importlib, "import_module") as importer,
+        ):
+            for load in (
+                lambda: module._load_default_runtime("0.3.4"),
+                lambda: module.load_persisted_grant_models(expected_version="0.3.4"),
+            ):
+                with self.subTest(loader=load):
+                    with self.assertRaises(module.McpGatewayError) as error:
+                        load()
+                    self.assertEqual(error.exception.code, "mcp_runtime_incompatible")
+                    self.assertNotIn("fixture-only diagnostic", str(error.exception))
+        importer.assert_not_called()
+
+        with (
+            mock.patch.object(module, "_require_runtime_package", return_value=Path("/fixture/weex_mcp")),
+            mock.patch.object(module, "_import_runtime_module", side_effect=RuntimeError("fixture-only diagnostic")),
+            self.assertRaises(module.McpGatewayError) as error,
+        ):
+            module.load_persisted_grant_models(expected_version="0.3.4")
+        self.assertEqual(error.exception.code, "mcp_runtime_incompatible")
+        self.assertNotIn("fixture-only diagnostic", str(error.exception))
 
     def test_probe_projects_safe_v2_status(self) -> None:
         gateway, _service = self.make_gateway(trade_enabled=False)

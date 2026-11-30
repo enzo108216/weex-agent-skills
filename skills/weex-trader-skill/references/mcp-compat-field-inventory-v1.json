@@ -745,6 +745,16 @@
         },
         {
           "evidence": "references/contract-api-definitions.json:account.get_commission_rate:response_params",
+          "legacy_path": "/data/apiMakerCommissionRate",
+          "scenario": "success"
+        },
+        {
+          "evidence": "references/contract-api-definitions.json:account.get_commission_rate:response_params",
+          "legacy_path": "/data/apiTakerCommissionRate",
+          "scenario": "success"
+        },
+        {
+          "evidence": "references/contract-api-definitions.json:account.get_commission_rate:response_params",
           "legacy_path": "/data/makerCommissionRate",
           "scenario": "success"
         },
@@ -12723,14 +12733,14 @@
   },
   "field_path_contract": "rfc6901-pattern-v1",
   "generation_contract": "legacy-facade-and-api-catalog-v1",
-  "inventory_digest": "sha256:95737d9647cdecd8eae2d67a9fbb823cc9b56753522459fa55603cfea73fddc1",
+  "inventory_digest": "sha256:f1a5ce38131aceac8492a364a8d5154e18188c63ebbc8ffe00fdb20bbebf7877",
   "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
   "review_status": "REVIEWED",
   "schema_version": 1,
   "source_catalog_digests": {
-    "contract": "sha256:7bb353ef83f9fcdf6edcc9e25078b1fad1896e1c207bc60bf86935cec52a732e",
-    "partner": "sha256:7b8d50443adbf5992587f827d0f99515810b3ef4a6d829cf4e1b81021c321082",
-    "spot": "sha256:e6835a8bdd983115c68e8a8afddf8e99461f7eb33a29bd15bd0a72e7712c516f"
+    "contract": "sha256:2c462bfb7694dc252e7c90c676701dc0482de9724aca378fca4f662e8065aa93",
+    "spot": "sha256:e6835a8bdd983115c68e8a8afddf8e99461f7eb33a29bd15bd0a72e7712c516f",
+    "partner": "sha256:7b8d50443adbf5992587f827d0f99515810b3ef4a6d829cf4e1b81021c321082"
   },
   "source_evidence_digests": {
     "gateway": "sha256:7e3823d2071fb95004f7c8a1dc54c4e85adbc77a5d10cb114abcb37560d221d1",

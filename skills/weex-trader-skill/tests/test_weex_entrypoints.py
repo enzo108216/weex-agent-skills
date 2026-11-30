@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -464,6 +465,52 @@ runpy.run_path(script_path, run_name="__main__")
         preflight_mock.assert_called_once_with(command="spot.place-order", auto_setup=True, language=None)
         resolve_mock.assert_not_called()
 
+    def test_private_dry_runs_use_metadata_without_startup_side_effects(self) -> None:
+        import weex_contract_api as contract
+        import weex_profile_store as profiles
+        import weex_spot_api as spot
+
+        for module, client, endpoint, base in (
+            (contract, contract.WeexContractClient, "account.get_account_balance", "https://offline-contract.weex.tech"),
+            (spot, spot.WeexSpotClient, "spot.account.get_account_balance", "https://offline-spot.weex.tech"),
+        ):
+            with self.subTest(endpoint=endpoint), tempfile.TemporaryDirectory() as tempdir:
+                config = Path(tempdir)
+                meta = config / "profiles.meta.json"
+                meta.write_text(json.dumps({
+                    "version": 1, "default_profile_id": "fixture-1", "profiles": {"fixture-1": {
+                        "id": "fixture-1", "name": "fixture", "spot_base_url": "https://offline-spot.weex.tech",
+                        "contract_base_url": "https://offline-contract.weex.tech",
+                    }},
+                }), encoding="utf-8")
+
+                def describe(active_client, selected_endpoint, *, query, body):
+                    return {"method": selected_endpoint.method, "url": active_client.base_url + selected_endpoint.path,
+                            "headers": {"ACCESS-SIGN": "***"}, "query": query, "body": body}
+
+                stream = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"WEEX_TRADER_SKILL_HOME": str(config)}, clear=True),
+                    mock.patch.object(sys, "argv", ["fixture", "--profile", "fixture", "call", "--endpoint", endpoint, "--dry-run"]),
+                    mock.patch.object(module, "refresh_agent_records") as refresh,
+                    mock.patch.object(module, "ensure_private_runtime_ready") as preflight,
+                    mock.patch.object(profiles, "vault_status", side_effect=AssertionError("dry-run must not inspect Vault")) as vault,
+                    mock.patch.object(profiles, "load_profile_credentials", side_effect=AssertionError("dry-run must not load credentials")) as credentials,
+                    mock.patch.object(client, "describe_request", autospec=True, side_effect=describe) as descriptor,
+                    mock.patch.object(client, "read_endpoint", side_effect=AssertionError("dry-run must not send")),
+                    contextlib.redirect_stdout(stream),
+                ):
+                    self.assertEqual(module.main(), 0)
+                payload = json.loads(stream.getvalue())
+                self.assertIs(payload["dry_run"], True)
+                self.assertTrue(payload["url"].startswith(base + "/"))
+                self.assertEqual(set(config.iterdir()), {meta})
+                refresh.assert_not_called()
+                vault.assert_not_called()
+                credentials.assert_not_called()
+                descriptor.assert_called_once()
+                self.assertTrue(all(call.kwargs.get("auto_setup") is False for call in preflight.mock_calls))
+
     def test_auto_trade_migration_status_missing_state_does_not_initialize(self) -> None:
         import weex_auto_trade as auto
 
@@ -601,7 +648,7 @@ runpy.run_path(script_path, run_name="__main__")
         import weex_contract_api as contract
 
         client = contract.WeexContractClient(
-            base_url=contract.DEFAULT_BASE_URL,
+            base_url="https://stg-api-contract.weex.tech",
             timeout=contract.DEFAULT_TIMEOUT,
             locale=contract.DEFAULT_LOCALE,
             api_key=None,
@@ -624,7 +671,7 @@ runpy.run_path(script_path, run_name="__main__")
         wire_body = {**body, "quantity": "0.01"}
         client.mcp_trade_facade.describe.return_value = {
             "method": "POST",
-            "url": "https://api-contract.weex.com/capi/v3/sim/order",
+            "url": "https://stg-api-contract.weex.tech/capi/v3/sim/order",
             "headers": {
                 "ACCESS-SIGN": "***",
                 "ACCESS-TIMESTAMP": "<generated-at-send>",
@@ -809,6 +856,72 @@ runpy.run_path(script_path, run_name="__main__")
             },
         )
 
+    def test_mutation_cli_rejects_unconfirmable_route_override_before_preparing(self) -> None:
+        import weex_contract_api as contract
+        import weex_spot_api as spot
+
+        override = "https://override.weex.tech"
+        profile = types.SimpleNamespace(
+            profile_id="stable-id", name="saved", spot_base_url=spot.DEFAULT_BASE_URL,
+            contract_base_url=contract.DEFAULT_BASE_URL,
+        )
+        for module, key in (
+            (spot, "spot.order.place_order"),
+            (contract, "transaction.place_order"),
+        ):
+            for argv, should_dispatch in (
+                (["--base-url", override, "call", "--endpoint", key], False),
+                (["--base-url", override, "call", "--endpoint", key, "--dry-run"], True),
+                (["--base-url", override, "ticker", "--symbol", "ETHUSDT"], True),
+                (["--base-url", module.DEFAULT_BASE_URL, "call", "--endpoint", key], True),
+            ):
+                with (
+                    self.subTest(module=module.__name__, argv=argv),
+                    mock.patch.object(sys, "argv", [module.__file__, *argv]),
+                    mock.patch.object(module, "refresh_agent_records"),
+                    mock.patch.object(module, "ensure_private_runtime_ready"),
+                    mock.patch.object(module, "resolve_runtime_profile", return_value=profile),
+                    mock.patch.object(module, "cmd_call", return_value=0) as call,
+                    mock.patch.object(module, "cmd_ticker", return_value=0) as ticker,
+                ):
+                    if not should_dispatch:
+                        with self.assertRaisesRegex(SystemExit, "trade_route_override_unsupported"):
+                            module.main()
+                        call.assert_not_called()
+                        ticker.assert_not_called()
+                    else:
+                        self.assertEqual(module.main(), 0)
+                        self.assertEqual(call.call_count + ticker.call_count, 1)
+
+    def test_equivalent_default_port_override_keeps_saved_trading_route(self) -> None:
+        import weex_contract_api as contract
+        import weex_spot_api as spot
+
+        for module, route_field, settings_field, endpoint in (
+            (spot, "spot_base_url", "spot_base_url", "spot.order.place_order"),
+            (contract, "contract_base_url", "futures_base_url", "transaction.place_order"),
+        ):
+            for suffix, override_suffix in (("", ":443"), (":443", "")):
+                saved_route = module.DEFAULT_BASE_URL + suffix
+                profile = types.SimpleNamespace(
+                    profile_id="stable-id", name="saved", spot_base_url=spot.DEFAULT_BASE_URL,
+                    contract_base_url=contract.DEFAULT_BASE_URL,
+                )
+                setattr(profile, route_field, saved_route)
+                argv = ["--base-url", module.DEFAULT_BASE_URL + override_suffix, "call", "--endpoint", endpoint]
+                with (
+                    self.subTest(module=module.__name__, saved_route=saved_route),
+                    mock.patch.object(sys, "argv", [module.__file__, *argv]),
+                    mock.patch.object(module, "refresh_agent_records"),
+                    mock.patch.object(module, "ensure_private_runtime_ready"),
+                    mock.patch.object(module, "resolve_runtime_profile", return_value=profile),
+                    mock.patch.object(module, "cmd_call", return_value=0) as call,
+                ):
+                    self.assertEqual(module.main(), 0)
+                    client = call.call_args.args[1]
+                    self.assertEqual(client.base_url, saved_route)
+                    self.assertEqual(getattr(client.mcp_trade_settings_factory(), settings_field), saved_route)
+
     def test_contract_write_prepares_then_confirms_the_saved_intent(self) -> None:
         import weex_contract_api as contract
         import weex_trade_guard as guard
@@ -892,7 +1005,7 @@ runpy.run_path(script_path, run_name="__main__")
             "prepared_artifact_digest": risk_signature,
             "trading_mode": "live",
             "market": "futures",
-            "profile_binding": {"profile_name": "main"},
+            "profile_binding": {"profile_id": "profile-id", "profile_name": "main"},
         }
         stdout = io.StringIO()
         with (
@@ -1460,7 +1573,7 @@ runpy.run_path(script_path, run_name="__main__")
             "prepared_artifact_digest": risk_signature,
             "trading_mode": "live",
             "market": "spot",
-            "profile_binding": {"profile_name": "main"},
+            "profile_binding": {"profile_id": "profile-id", "profile_name": "main"},
         }
         args = guard.build_parser().parse_args([
             "confirm-mutation", "--intent-id", "intent-spot-1",
