@@ -548,6 +548,416 @@ class McpTradeCompatTests(unittest.TestCase):
         )
         self.assertIs(gateway.init_kwargs["grant_consumer"], kernel.store_marker)
 
+    def test_generic_order_preview_projects_only_bound_order_terms(self) -> None:
+        limit_order = {
+            "symbol": "BTCUSDT", "side": "BUY", "type": "LIMIT", "quantity": "1",
+            "price": "400", "timeInForce": "GTC", "newClientOrderId": "ordinary-fixture",
+        }
+        for key, product, body, canonical_overrides, expected in (
+            (
+                "spot.order.place_order", "spot", limit_order,
+                {"time_in_force": "IOC"}, {"time_in_force": "IOC"},
+            ),
+            (
+                "transaction.place_order", "contract",
+                dict(limit_order, positionSide="LONG", tpTriggerPrice="410", slTriggerPrice="390",
+                     TpWorkingType="CONTRACT_PRICE"),
+                {"time_in_force": "POST_ONLY", "tp_trigger_price": "420", "sl_trigger_price": "380",
+                 "tp_working_type": "MARK_PRICE"},
+                {"time_in_force": "POST_ONLY", "tp_trigger_price": "420", "sl_trigger_price": "380",
+                 "tp_working_type": "MARK_PRICE", "sl_working_type": "CONTRACT_PRICE"},
+            ),
+        ):
+            with self.subTest(endpoint=key):
+                gateway = FakeGateway()
+                original_prepare = gateway.prepare_mutation
+
+                def prepare(tool, arguments):
+                    prepared = original_prepare(tool, arguments)
+                    prepared["canonical_arguments"].update(canonical_overrides)
+                    return prepared
+
+                gateway.prepare_mutation = prepare
+                with self.facade(gateway) as (facade, kernel):
+                    result = self.preview(facade, key, body, product=product)
+                self.assertTrue(result["ok"], result.get("error"))
+                self.assertEqual(result["summary"].get("order"), expected)
+                self.assertEqual(result["risk_signature"], kernel.intent["prepared_artifact_digest"])
+                self.assertEqual(gateway.calls, [])
+
+    def test_generic_tp_sl_preview_projects_the_prepared_effective_conditions(self) -> None:
+        place_body = {
+            "symbol": "BTCUSDT", "clientAlgoId": "tp-fixture", "planType": "TAKE_PROFIT",
+            "triggerPrice": "410", "positionSide": "LONG",
+        }
+        for operation, body, canonical_overrides, expected in (
+            (
+                "place", {**place_body, "quantity": "1", "executePrice": "415", "triggerPriceType": "MARK_PRICE"},
+                {"trigger_price": "420", "execute_price": "425", "quantity": "2"},
+                {"symbol": "BTCUSDT", "plan_type": "TAKE_PROFIT", "position_side": "LONG",
+                 "trigger_price": "420", "trigger_price_type": "MARK_PRICE", "execute_price": "425",
+                 "execution_mode": "LIMIT", "quantity_mode": "exact", "quantity": "2"},
+            ),
+            (
+                "place", {**place_body, "quantity": "0"}, {"trigger_price": "420"},
+                {"symbol": "BTCUSDT", "plan_type": "TAKE_PROFIT", "position_side": "LONG",
+                 "trigger_price": "420", "trigger_price_type": "CONTRACT_PRICE", "execute_price": "0",
+                 "execution_mode": "MARKET", "quantity_mode": "full_position"},
+            ),
+            (
+                "modify", {"orderId": "123", "triggerPrice": "410", "executePrice": "415", "triggerPriceType": "MARK_PRICE"},
+                {"trigger_price": "420", "execute_price": "425"},
+                {"order_id": "123", "trigger_price": "420", "trigger_price_type": "MARK_PRICE",
+                 "execute_price": "425", "execution_mode": "LIMIT"},
+            ),
+            (
+                "modify", {"orderId": "123", "triggerPrice": "410"}, {"trigger_price": "420"},
+                {"order_id": "123", "trigger_price": "420", "trigger_price_type": "CONTRACT_PRICE",
+                 "execute_price": "0", "execution_mode": "MARKET"},
+            ),
+        ):
+            with self.subTest(operation=operation, execution=expected["execution_mode"]):
+                gateway = FakeGateway()
+                original_prepare = gateway.prepare_mutation
+
+                def prepare(tool, arguments):
+                    prepared = original_prepare(tool, arguments)
+                    prepared["canonical_arguments"].update(canonical_overrides)
+                    return prepared
+
+                gateway.prepare_mutation = prepare
+                with self.facade(gateway) as (facade, kernel):
+                    result = self.preview(facade, f"transaction.{operation}_tp_sl_order", body)
+                self.assertTrue(result["ok"], result.get("error"))
+                self.assertEqual(result["summary"].get("tp_sl"), expected)
+                self.assertEqual(result["risk"], kernel.intent["prepared_mutation"]["risk_facts"])
+                self.assertEqual(result["risk_signature"], kernel.intent["prepared_artifact_digest"])
+                self.assertEqual(gateway.calls, [])
+
+    def test_batch_order_preview_projects_all_bound_legs_in_order(self) -> None:
+        limit = {
+            "side": "BUY", "type": "LIMIT", "timeInForce": "GTC", "price": "400",
+            "quantity": "1", "newClientOrderId": "bound-first",
+        }
+        market = {"side": "SELL", "type": "MARKET", "quantity": "2", "newClientOrderId": "bound-second"}
+        for key, product, order_field, root, orders, terms in (
+            (
+                "spot.order.bulk_order", "spot", "orderList", {"symbol": "BTCUSDT"}, [limit, market],
+                [{"time_in_force": "IOC"}, {}],
+            ),
+            (
+                "transaction.place_orders_batch", "contract", "batchOrders", {},
+                [dict(limit, symbol="BTCUSDT", positionSide="LONG", tpTriggerPrice="999"),
+                 dict(market, symbol="ETHUSDT", positionSide="SHORT", slTriggerPrice="999")],
+                [{"position_side": "LONG", "time_in_force": "POST_ONLY", "tp_trigger_price": "420",
+                  "tp_working_type": "MARK_PRICE"},
+                 {"position_side": "SHORT", "sl_trigger_price": "380", "sl_working_type": "CONTRACT_PRICE"}],
+            ),
+        ):
+            with self.subTest(product=product):
+                gateway = FakeGateway()
+                original_prepare = gateway.prepare_mutation
+
+                def prepare(tool, arguments):
+                    prepared = original_prepare(tool, arguments)
+                    prepared_orders = prepared["canonical_arguments"]["orders"]
+                    for leg, overrides in zip(prepared_orders, terms):
+                        leg.update({field: value for field, value in overrides.items() if field != "sl_working_type"})
+                    return prepared
+
+                gateway.prepare_mutation = prepare
+                with self.facade(gateway) as (facade, kernel):
+                    result = self.preview(facade, key, {**root, order_field: orders}, product=product)
+                self.assertTrue(result["ok"], result.get("error"))
+                self.assertEqual(result["summary"].get("orders"), [
+                    {"symbol": "BTCUSDT", "side": "BUY", "order_type": "LIMIT", "quantity": "1", "price": "400",
+                     "client_order_id": "bound-first", **terms[0]},
+                    {"symbol": "BTCUSDT" if product == "spot" else "ETHUSDT", "side": "SELL", "order_type": "MARKET",
+                     "quantity": "2", "client_order_id": "bound-second", **terms[1]},
+                ])
+                self.assertEqual(result["risk_signature"], kernel.intent["prepared_artifact_digest"])
+                self.assertEqual(gateway.calls, [])
+
+    def test_monitor_preview_passes_account_binding_to_prepare_before_saving(self) -> None:
+        gateway = FakeGateway()
+        expected = "sha256:" + "8" * 64
+        saver = mock.Mock()
+        expected_failure = self.trade.McpGatewayError("reconciliation_binding_mismatch", "The account changed.")
+        with mock.patch.object(gateway, "prepare_mutation", side_effect=expected_failure) as prepare:
+            facade = self.trade.McpTradeFacade(
+                settings=self.settings,
+                gateway_factory=lambda **_kwargs: gateway,
+                intent_saver=saver,
+                expected_account_binding=expected,
+            )
+            result = self.preview(
+                facade, "spot.order.place_order",
+                {"symbol": "BTCUSDT", "side": "BUY", "type": "MARKET", "quantity": "1"},
+                product="spot",
+            )
+        self.assertEqual(prepare.call_args.kwargs, {"expected_account_binding": expected})
+        self.assertEqual(result["error"]["code"], "reconciliation_binding_mismatch")
+        saver.assert_not_called()
+
+    def test_monitor_preview_saves_shortened_cutoff_and_cannot_confirm_at_expiry(self) -> None:
+        import weex_order_intent_state as intent_state
+
+        gateway = FakeGateway()
+        expected_binding = "sha256:" + "8" * 64
+        cutoff = 700
+        prepare = gateway.prepare_mutation
+        facade = self.trade.McpTradeFacade(
+            settings=self.settings, gateway_factory=lambda **_kwargs: gateway,
+            expected_account_binding=expected_binding, monitor_deadline_ms=cutoff, clock=lambda: 500,
+        )
+        with mock.patch.object(gateway, "prepare_mutation", side_effect=lambda tool, arguments, **_kwargs: {
+            **prepare(tool, arguments), "expires_at": cutoff,
+        }) as bound_prepare:
+            preview = self.preview(
+                facade, "transaction.place_order",
+                {"symbol": "BTCUSDT", "side": "BUY", "positionSide": "LONG", "type": "MARKET", "quantity": "1"},
+            )
+        self.assertTrue(preview["ok"], preview.get("error"))
+        self.assertEqual(bound_prepare.call_args.kwargs, {
+            "expected_account_binding": expected_binding, "monitor_deadline_ms": cutoff,
+        })
+        saved = intent_state.load_manual_intent(now_ms=501)
+        self.assertEqual(saved["expires_at"], cutoff)
+        facade._clock = lambda: cutoff
+        binding = {"intent_id": preview["intent_id"], "prepared_artifact_digest": preview["risk_signature"]}
+        self.assertFalse(facade.confirm_intent(**binding)["ok"])
+        self.assertFalse(facade.confirm_intent(**binding)["ok"])
+        self.assertEqual(gateway.calls, [])
+
+    def test_manual_fixed_position_close_rejects_drift_in_prepared_snapshot_before_persisting(self) -> None:
+        import weex_contract_api as contract_api
+        import weex_trade_guard as guard
+
+        order = {
+            "position_id": "1001", "symbol": "ETHUSDT", "position_side": "LONG",
+            "side": "SELL", "type": "MARKET", "quantity": "0.001",
+        }
+        account = {
+            "partial": False, "degraded_reasons": [],
+            "positions": [{"position_id": "1001", "symbol": "ETHUSDT", "position_side": "LONG",
+                           "quantity": "0.001", "position_mode": "SEPARATED"}],
+        }
+        snapshot = {"position_id": "1001", "symbol": "ETHUSDT", "position_side": "LONG",
+                    "size": "0.001", "observed_at": 100}
+        cases = (
+            ({"size": "0.002"}, False), ({"size": "NaN"}, False),
+            ({"position_id": "1002"}, False), ({"symbol": "BTCUSDT"}, False),
+            ({"position_side": "SHORT"}, False), (None, False), ({"size": "0.0010"}, True),
+        )
+        for updates, matches in cases:
+            with self.subTest(snapshot_update=updates, matches=matches):
+                gateway = FakeGateway()
+                original_prepare = gateway.prepare_mutation
+
+                def prepare(name, arguments):
+                    value = original_prepare(name, arguments)
+                    if updates is not None:
+                        value["precondition"]["facts"]["position_snapshot"] = {**snapshot, **updates}
+                    return value
+
+                gateway.prepare_mutation = prepare
+                with self.facade(gateway) as (facade, kernel):
+                    client = contract_api.WeexContractClient(
+                        base_url="https://api-contract.weex.com", timeout=15, locale="en-US",
+                        api_key=None, api_secret=None, api_passphrase=None, profile_name="main",
+                        mcp_trade_facade=facade,
+                    )
+                    with mock.patch.object(guard, "_build_contract_client", return_value=(contract_api, client)):
+                        if matches:
+                            preview = guard._preview_manual_order_trade(
+                                market="futures", profile_name="main", trading_mode="live",
+                                raw_order=order, risk_payload=account,
+                            )
+                            self.assertEqual(preview["intent_id"], kernel.intent["intent_id"])
+                            self.assertEqual(kernel.intent["state"], "UNCLAIMED")
+                        else:
+                            with self.assertRaisesRegex(guard.AggregationInputError, "position_snapshot_mismatch"):
+                                guard._preview_manual_order_trade(
+                                    market="futures", profile_name="main", trading_mode="live",
+                                    raw_order=order, risk_payload=account,
+                                )
+                            self.assertIsNone(kernel.intent)
+                            self.assertEqual(gateway.grants, [])
+                self.assertEqual(gateway.prepares, [("trade_close_positions", {
+                    "market": "futures", "trading_mode": "live", "scope": "position",
+                    "position_id": "1001", "symbol": "ETHUSDT",
+                })])
+                self.assertEqual(gateway.calls, [])
+
+    def test_manual_limit_price_is_canonical_in_previews_and_descriptions(self) -> None:
+        cases = (
+            ("spot.order.place_order", "spot", None),
+            ("spot.order.bulk_order", "spot", "orderList"),
+            ("transaction.place_order", "contract", None),
+            ("transaction.place_orders_batch", "contract", "batchOrders"),
+        )
+        for key, product, batch_field in cases:
+            with self.subTest(endpoint=key):
+                leg = {
+                    "side": "BUY",
+                    "type": "LIMIT",
+                    "timeInForce": "POST_ONLY",
+                    "quantity": "0.0100",
+                    "price": "1716.50",
+                    "newClientOrderId": "first",
+                }
+                if product == "contract":
+                    leg.update(symbol="ETHUSDT", positionSide="LONG")
+                if batch_field:
+                    body = {batch_field: [leg, dict(leg, price="1700.00", newClientOrderId="second")]}
+                    if product == "spot":
+                        body["symbol"] = "ETHUSDT"
+                else:
+                    body = dict(leg, symbol="ETHUSDT")
+                original_body = copy.deepcopy(body)
+                entry = mapping_entry(self.mapping, key)
+                base_url = self.settings.spot_base_url if product == "spot" else self.settings.futures_base_url
+                gateway = FakeGateway([])
+                with self.facade(gateway) as (facade, kernel):
+                    preview = self.preview(facade, key, body, product=product)
+                    with mock.patch.object(
+                        facade,
+                        "_request_describer",
+                        return_value={
+                            "structured_content": {
+                                "ok": True,
+                                "result": {"request": {
+                                    "method": "POST", "url": base_url + entry["path"],
+                                    "headers": {}, "query": {}, "body": {},
+                                }},
+                            },
+                            "is_error": False,
+                            "transport_meta": None,
+                        },
+                    ) as describe:
+                        facade.describe(
+                            product=product, endpoint=endpoint_from_mapping(entry),
+                            query={}, body=body,
+                        )
+                self.assertTrue(preview["ok"])
+                self.assertEqual(body, original_body)
+                self.assertEqual(gateway.calls, [])
+                prepared_args = gateway.prepares[0][1]
+                self.assertEqual(kernel.intent["direct_arguments"], prepared_args)
+                self.assertEqual(describe.call_args.kwargs["arguments"], prepared_args)
+                prepared_legs = prepared_args["orders"] if batch_field else [prepared_args]
+                self.assertEqual(
+                    [(row["price"], row["quantity"], row["client_order_id"], row["time_in_force"])
+                     for row in prepared_legs],
+                    [("1716.5", "0.01", "first", "POST_ONLY")]
+                    + ([("1700", "0.01", "second", "POST_ONLY")] if batch_field else []),
+                )
+
+    def test_manual_decimals_preserve_invalid_syntax_and_normalize_demo(self) -> None:
+        leg = {"symbol": "ETHUSDT", "side": "BUY", "type": "LIMIT",
+               "timeInForce": "GTC", "quantity": "0.01", "newClientOrderId": "test-order"}
+        for price, expected in (
+            ("0.0100", "0.01"), (1700.0, "1700"), (0.00001, "0.00001"),
+            ("0.000", "0.000"), ("01.20", "01.20"),
+            ("+1.0", "+1.0"), ("-1.20", "-1.20"), ("1e1", "1e1"),
+            ("1.20 ", "1.20 "), ("١.20", "١.20"), ("1700", "1700"),
+        ):
+            with self.subTest(price=price):
+                gateway = FakeGateway([])
+                with self.facade(gateway) as (facade, _kernel):
+                    self.preview(facade, "spot.order.place_order", dict(leg, price=price), product="spot")
+                self.assertEqual(gateway.prepares[0][1]["price"], expected)
+
+        gateway = FakeGateway([])
+        with self.facade(gateway) as (facade, _kernel):
+            self.preview(
+                facade, "sim.transaction.place_order",
+                dict(leg, symbol="ETHSUSDT", positionSide="LONG", price="1716.50", quantity="0.0100"),
+            )
+        self.assertEqual(gateway.prepares[0][1]["price"], "1716.5")
+        self.assertEqual(gateway.prepares[0][1]["quantity"], "0.01")
+
+    def test_manual_missing_batch_is_validated_by_direct(self) -> None:
+        for key, product in (
+            ("spot.order.bulk_order", "spot"),
+            ("transaction.place_orders_batch", "contract"),
+        ):
+            with self.subTest(endpoint=key):
+                error = self.trade.McpGatewayError("invalid_arguments", "Batch orders are required.")
+                gateway = FakeGateway(prepare_error=error)
+                with self.facade(gateway) as (facade, kernel):
+                    preview = self.preview(facade, key, {}, product=product)
+                    with mock.patch.object(facade, "_request_describer", side_effect=error):
+                        with self.assertRaises(self.trade.McpTradeCompatibilityError) as raised:
+                            facade.describe(
+                                product=product,
+                                endpoint=endpoint_from_mapping(mapping_entry(self.mapping, key)),
+                                query={}, body={},
+                            )
+                self.assertEqual(preview["error"]["code"], "invalid_arguments")
+                self.assertEqual(raised.exception.code, "invalid_arguments")
+                self.assertIsNone(kernel.intent)
+                self.assertEqual(gateway.calls, [])
+
+    def test_batch_cancel_preview_omits_empty_alternate_selector(self) -> None:
+        for key, product, market, order_key, client_key in (
+            ("spot.order.bulk_cancel", "spot", "spot", "orderIds", "origClientOrderIds"),
+            ("transaction.cancel_orders_batch", "contract", "futures", "orderIdList", "origClientOrderIdList"),
+        ):
+            for body, expected in (
+                ({order_key: [123], client_key: []}, {"order_ids": ["123"]}),
+                ({order_key: [], client_key: ["client-1"]}, {"client_order_ids": ["client-1"]}),
+            ):
+                with self.subTest(endpoint=key, body=body):
+                    gateway = FakeGateway()
+                    with self.facade(gateway) as (facade, kernel):
+                        try:
+                            result = self.preview(facade, key, body, product=product)
+                        except self.trade.McpTradeCompatibilityError as exc:
+                            self.fail(f"{exc.code}: {exc.message}")
+                    self.assertTrue(result["ok"], result.get("error"))
+                    self.assertEqual(gateway.prepares, [(
+                        "trade_cancel_batch_orders", {"market": market, "trading_mode": "live", **expected},
+                    )])
+                    self.assertEqual(kernel.intent["direct_arguments"], gateway.prepares[0][1])
+                    self.assertEqual(gateway.calls, [])
+
+    def test_batch_cancel_dry_run_preserves_direct_selector_validation(self) -> None:
+        if importlib.util.find_spec("weex_mcp") is None:
+            self.skipTest("verified weex-mcp package is not installed")
+        facade = self.trade.McpTradeFacade(settings=self.settings)
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected HTTP request")):
+            for key, product, order_key, client_key in (
+                ("spot.order.bulk_cancel", "spot", "orderIds", "origClientOrderIds"),
+                ("transaction.cancel_orders_batch", "contract", "orderIdList", "origClientOrderIdList"),
+            ):
+                endpoint = endpoint_from_mapping(mapping_entry(self.mapping, key))
+                for body, expected in (
+                    ({order_key: [123], client_key: []}, {order_key: [123]}),
+                    ({order_key: [], client_key: ["client-1"]}, {client_key: ["client-1"]}),
+                ):
+                    with self.subTest(endpoint=key, body=body):
+                        try:
+                            description = facade.describe(product=product, endpoint=endpoint, query={}, body=body)
+                        except self.trade.McpTradeCompatibilityError as exc:
+                            self.fail(f"{exc.code}: {exc.message}")
+                        self.assertEqual(description["body"], expected)
+                for body in (
+                    {},
+                    {order_key: []},
+                    {client_key: []},
+                    {order_key: [], client_key: []},
+                    {order_key: [123], client_key: ["client-1"]},
+                    {order_key: [123], client_key: None},
+                    {order_key: [123], client_key: ""},
+                    {order_key: None, client_key: ["client-1"]},
+                    {order_key: "", client_key: ["client-1"]},
+                ):
+                    with self.subTest(endpoint=key, body=body):
+                        with self.assertRaises(self.trade.McpTradeCompatibilityError) as raised:
+                            facade.describe(product=product, endpoint=endpoint, query={}, body=body)
+                        self.assertEqual(raised.exception.code, "invalid_arguments")
+
     def test_spot_batch_maps_once_with_stable_ids_and_symbol_fanout(self) -> None:
         gateway = FakeGateway([])
         with self.facade(gateway) as (facade, _kernel):

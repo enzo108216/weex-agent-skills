@@ -504,6 +504,34 @@ def _state_operation_lock(state: Any):
     return candidate
 
 
+def _read_existing_auto_submission(
+    *, state: Any, strategy_id: str, authorization_id: str, idempotency_key: str,
+    operation_key: str, orders: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Project a matching durable group without constructing a trading runtime."""
+    operation = resolve_official_auto_trade_operation(operation_key)
+    if (
+        operation is None or not orders or len(orders) > operation["max_legs"]
+        or (operation["kind"] != "BATCH" and len(orders) != 1)
+        or any(not isinstance(order, dict) or set(order) - operation["allowed_order_fields"] for order in orders)
+        or any(_validate_official_order_semantics(operation, order) for order in orders)
+        or not callable(getattr(type(state), "get_submission_group_by_idempotency", None))
+    ):
+        return None
+    group = state.get_submission_group_by_idempotency(
+        strategy_id=strategy_id, authorization_id=authorization_id, idempotency_key=idempotency_key,
+        request_fingerprint=_request_fingerprint(operation_key, orders), legacy_legs=_legacy_replay_legs(operation, orders),
+    )
+    if group is None:
+        return None
+    statuses = {leg["usage_status"] for leg in group["legs"]}
+    status = next(iter(statuses)) if len(statuses) == 1 else "SUBMISSION_GROUP_PARTIAL"
+    return {
+        "ok": status == "ACCEPTED", "status": status, "advisory_alerts": [], "blocking_reasons": [],
+        "legs": group["legs"], "next_action": "INSPECT_EXISTING_USAGE",
+    }
+
+
 def submit_authorized_order(
     *,
     state: Any,
@@ -519,6 +547,7 @@ def submit_authorized_order(
     confirm_live: bool,
     now: Any = None,
     now_ms: int | None = None,
+    _atomic_mcp_submission: bool = False,
 ) -> dict[str, Any]:
     """Run an authorized order while restore and other state operations are excluded."""
     if confirm_live is not True:
@@ -536,6 +565,7 @@ def submit_authorized_order(
             confirm_live=confirm_live,
             now=now,
             now_ms=now_ms,
+            _atomic_mcp_submission=_atomic_mcp_submission,
         )
     stack = ExitStack()
     try:
@@ -565,6 +595,7 @@ def submit_authorized_order(
             confirm_live=confirm_live,
             now=now,
             now_ms=now_ms,
+            _atomic_mcp_submission=_atomic_mcp_submission,
         )
 
 
@@ -583,6 +614,7 @@ def _submit_authorized_order_unlocked(
     confirm_live: bool,
     now: Any = None,
     now_ms: int | None = None,
+    _atomic_mcp_submission: bool = False,
 ) -> dict[str, Any]:
     """Run the deterministic authorized path with injected official-data and REST boundaries."""
     if confirm_live is not True:
@@ -701,54 +733,28 @@ def _submit_authorized_order_unlocked(
             )
 
     request_fingerprint = _request_fingerprint(operation_key, orders)
-    replay_reader = getattr(type(state), "get_submission_group_by_idempotency", None)
-    if callable(replay_reader):
-        try:
-            existing_group = state.get_submission_group_by_idempotency(
-                authorization_id=authorization_id,
-                idempotency_key=idempotency_key,
-                request_fingerprint=request_fingerprint,
-                legacy_legs=_legacy_replay_legs(operation, orders),
-            )
-        except StateConflictError:
-            return _manual_fallback(
-                code="STATE_CONFLICT",
-                blocking_reasons=[
-                    {
-                        "code": "STATE_CONFLICT",
-                        "message": "prior automated-trading submission state is inconsistent",
-                    }
-                ],
-            )
-        except ValueError:
-            return _manual_fallback(
-                code="IDEMPOTENCY_CONFLICT",
-                blocking_reasons=[
-                    {
-                        "code": "IDEMPOTENCY_CONFLICT",
-                        "message": "idempotency key is already bound to a different request",
-                    }
-                ],
-            )
-        if existing_group is not None:
-            existing_statuses = {item["usage_status"] for item in existing_group["legs"]}
-            existing_status = (
-                next(iter(existing_statuses))
-                if len(existing_statuses) == 1
-                else "SUBMISSION_GROUP_PARTIAL"
-            )
-            return {
-                "ok": existing_status == "ACCEPTED",
-                "status": existing_status,
-                "advisory_alerts": [],
-                "blocking_reasons": [],
-                "legs": existing_group["legs"],
-                "next_action": "INSPECT_EXISTING_USAGE",
-            }
+    try:
+        replay = _read_existing_auto_submission(
+            state=state, strategy_id=strategy_id, authorization_id=authorization_id, idempotency_key=idempotency_key,
+            operation_key=operation_key, orders=orders,
+        )
+    except StateConflictError:
+        return _manual_fallback(
+            code="STATE_CONFLICT",
+            blocking_reasons=[{"code": "STATE_CONFLICT", "message": "prior automated-trading submission state is inconsistent"}],
+        )
+    except ValueError:
+        return _manual_fallback(
+            code="IDEMPOTENCY_CONFLICT",
+            blocking_reasons=[{"code": "IDEMPOTENCY_CONFLICT", "message": "idempotency key is already bound to a different request"}],
+        )
+    if replay is not None:
+        return replay
 
     prepared: list[dict[str, Any]] = []
     advisory_alerts: list[Any] = []
     blocking_reasons: list[dict[str, str]] = []
+    spot_batch_debits: dict[tuple[str, str], tuple[Decimal, Decimal]] = {}
     for index, raw_order in enumerate(orders):
         if operation["kind"] == "CONDITIONAL":
             leg_type = "CONDITIONAL"
@@ -921,6 +927,7 @@ def _submit_authorized_order_unlocked(
                         }
                     )
                     continue
+                debit_asset, debit, balance = quote_asset, estimated_amount_u, available_balance
             elif side == "SELL":
                 snapshot_base_asset = str(
                     account_snapshot.get("base_asset") or ""
@@ -947,6 +954,7 @@ def _submit_authorized_order_unlocked(
                         }
                     )
                     continue
+                debit_asset, debit, balance = base_asset, order_quantity, base_available_quantity
             else:
                 blocking_reasons.append(
                     {
@@ -955,6 +963,22 @@ def _submit_authorized_order_unlocked(
                     }
                 )
                 continue
+            if operation["kind"] == "BATCH":
+                key = (side, debit_asset)
+                used, available = spot_batch_debits.get(key, (Decimal(0), balance))
+                available = min(available, balance)
+                if used + debit > available:
+                    blocking_reasons.append(
+                        {
+                            "code": (
+                                "INSUFFICIENT_AVAILABLE_BALANCE"
+                                if side == "BUY" else "INSUFFICIENT_BASE_ASSET_BALANCE"
+                            ),
+                            "message": "spot available balance is below the combined batch requirement",
+                        }
+                    )
+                    continue
+                spot_batch_debits[key] = (used + debit, available)
         prepared.append(
             {
                 **leg,
@@ -993,101 +1017,104 @@ def _submit_authorized_order_unlocked(
             advisory_alerts=advisory_alerts,
         )
 
-    try:
-        group = state.prepare_submission_group(
-            strategy_id=strategy_id,
-            authorization_id=authorization_id,
-            idempotency_key=idempotency_key,
-            legs=[
-                {
-                    "leg_id": item["leg_id"],
-                    "leg_index": item["leg_index"],
-                    "leg_type": item["leg_type"],
-                    "module": item["module"],
-                    "symbol": str(item["order"].get("symbol") or ""),
-                    "estimated_amount_u": item["valuation"]["estimated_amount_u"],
-                    "valuation_source": item["valuation"]["valuation_source"],
-                    "side": item["record_side"],
-                    "order_type": item["record_order_type"],
-                    "quantity": item["record_quantity"],
-                    "price": item["record_price"],
-                    "advisory_alerts": item["advisory_alerts"],
-                    "risk_rule_version": item["risk_rule_version"],
-                    "risk_input_timestamp": item["risk_input_timestamp"],
-                }
-                for item in prepared
-            ],
-            request_fingerprint=request_fingerprint,
-            now=now,
-        )
-        reservation_results = group["legs"]
-        order_records = group["legs"]
-        for item, order_record in zip(prepared, order_records):
-            raw_order = item["order"]
-            outgoing_order = dict(raw_order)
-            outgoing_order.pop("newClientOrderId", None)
-            outgoing_order.pop("clientAlgoId", None)
-            outgoing_order[item["client_order_field"]] = order_record["client_order_id"]
-            item["order"] = outgoing_order
-            item["usage_id"] = order_record["usage_id"]
-            item["client_order_id"] = order_record["client_order_id"]
-    except StateConflictError:
-        code = "STATE_CONFLICT"
-        return _manual_fallback(
-            code=code,
-            blocking_reasons=[
-                {
-                    "code": code,
-                    "message": "automated-trading authorization state is unavailable or inconsistent",
-                }
-            ],
-            advisory_alerts=advisory_alerts,
-        )
-    except ValueError as exc:
-        code = str(exc) if str(exc).isupper() else "HARD_CHECK_FAILED"
-        return _manual_fallback(
-            code=code,
-            blocking_reasons=[{"code": code, "message": "authorization, scope, or quota check failed"}],
-            advisory_alerts=advisory_alerts,
-        )
-
-    if group["replayed"]:
-        existing_statuses = {item["usage_status"] for item in order_records}
-        existing_status = (
-            next(iter(existing_statuses))
-            if len(existing_statuses) == 1
-            else "SUBMISSION_GROUP_PARTIAL"
-        )
-        return {
-            "ok": True,
-            "status": existing_status,
-            "advisory_alerts": advisory_alerts,
-            "blocking_reasons": [],
-            "legs": order_records,
-            "next_action": "INSPECT_EXISTING_USAGE",
+    reservation_legs = [
+        {
+            "leg_id": item["leg_id"],
+            "leg_index": item["leg_index"],
+            "leg_type": item["leg_type"],
+            "module": item["module"],
+            "symbol": str(item["order"].get("symbol") or ""),
+            "estimated_amount_u": item["valuation"]["estimated_amount_u"],
+            "valuation_source": item["valuation"]["valuation_source"],
+            "side": item["record_side"],
+            "order_type": item["record_order_type"],
+            "quantity": item["record_quantity"],
+            "price": item["record_price"],
+            "advisory_alerts": item["advisory_alerts"],
+            "risk_rule_version": item["risk_rule_version"],
+            "risk_input_timestamp": item["risk_input_timestamp"],
         }
+        for item in prepared
+    ]
+    group = None
+    if _atomic_mcp_submission:
+        group_id = "grp_" + uuid.uuid4().hex
+        client_order_ids = ["wxa_" + uuid.uuid4().hex[:24] for _ in prepared]
+    else:
+        # Explicitly injected submitters own their non-MCP boundary.
+        try:
+            group = state.prepare_submission_group(
+                strategy_id=strategy_id, authorization_id=authorization_id, idempotency_key=idempotency_key,
+                legs=reservation_legs, request_fingerprint=request_fingerprint, now=now,
+            )
+        except (StateConflictError, ValueError) as exc:
+            return _auto_reservation_failed(exc, advisory_alerts)
+        if group["replayed"]:
+            return _auto_group_replay(group, advisory_alerts)
+        client_order_ids = [item["client_order_id"] for item in group["legs"]]
+        for item, reservation in zip(prepared, group["legs"], strict=True):
+            item["usage_id"] = reservation["usage_id"]
+    for item, client_order_id in zip(prepared, client_order_ids, strict=True):
+        outgoing_order = dict(item["order"])
+        outgoing_order.pop("newClientOrderId", None)
+        outgoing_order.pop("clientAlgoId", None)
+        outgoing_order[item["client_order_field"]] = client_order_id
+        item["order"] = outgoing_order
+        item["client_order_id"] = client_order_id
 
+    from weex_mcp_auto_trade import AutoTradeDelegation, AutoTradeDelegationError
+
+    local_prepare_not_sent = False
+    delegation = None
     try:
-        from weex_mcp_auto_trade import AutoTradeDelegation
-
-        delegation = AutoTradeDelegation(
-            state=state,
-            authorization_id=authorization_id,
-            strategy_id=strategy_id,
-            submission_group_id=str(group["submission_group_id"]),
-            request_fingerprint=request_fingerprint,
-            usage_ids=[str(item["usage_id"]) for item in prepared],
-            client_order_ids=[str(item["client_order_id"]) for item in prepared],
-            expected_orders=[dict(item["order"]) for item in prepared],
-            operation_key=operation_key,
-        )
+        if _atomic_mcp_submission:
+            delegation = AutoTradeDelegation(
+                state=state,
+                authorization_id=authorization_id,
+                strategy_id=strategy_id,
+                submission_group_id=group_id,
+                idempotency_key=idempotency_key,
+                request_fingerprint=request_fingerprint,
+                client_order_ids=client_order_ids,
+                expected_orders=[dict(item["order"]) for item in prepared],
+                reservation_legs=reservation_legs,
+                operation_key=operation_key,
+            )
         submission_results = submitter(operation_key, prepared, delegation)
         if not isinstance(submission_results, list):
             raise RuntimeError("submission result is not a leg array")
-    except Exception:
-        submission_results = [
-            {"leg_id": item["leg_id"], "status": "REVIEW_REQUIRED"} for item in prepared
-        ]
+    except Exception as exc:
+        local_prepare_not_sent = isinstance(exc, AutoTradeDelegationError) and exc.code == "prepare_not_sent"
+        if _atomic_mcp_submission and (delegation is None or delegation.group is None):
+            if isinstance(exc, (ValueError, StateConflictError)):
+                return _auto_reservation_failed(exc, advisory_alerts)
+            if isinstance(exc, AutoTradeDelegationError):
+                code = exc.code.upper()
+                return _manual_fallback(
+                    code=code, blocking_reasons=[{"code": code, "message": exc.message}], advisory_alerts=advisory_alerts,
+                )
+            raise
+        if local_prepare_not_sent:
+            submission_results = [
+                {
+                    "leg_id": item["leg_id"], "client_order_id": item["client_order_id"],
+                    "status": "RELEASED", "error_code": "not_sent",
+                }
+                for item in prepared
+            ]
+        else:
+            submission_results = [
+                {"leg_id": item["leg_id"], "status": "REVIEW_REQUIRED"} for item in prepared
+            ]
+
+    if _atomic_mcp_submission:
+        if delegation is None or delegation.group is None:
+            raise StateConflictError("MCP submission did not bind a durable execution grant")
+        group = delegation.group
+        if group["replayed"]:
+            return _auto_group_replay(group, advisory_alerts)
+    reservation_results = group["legs"]
+    order_records = group["legs"]
 
     expected_by_leg_id = {item["leg_id"]: item for item in prepared}
     expected_by_client_order_id = {item["client_order_id"]: item for item in prepared}
@@ -1171,6 +1198,7 @@ def _submit_authorized_order_unlocked(
             error_code=(rejection_code_text if outcome == "RELEASED" else None),
             error_message=(rejection_message_text if outcome == "RELEASED" else None),
             now=now,
+            **({"require_unissued": True} if local_prepare_not_sent else {}),
         )
         final_leg = {
             **settled,
@@ -1179,7 +1207,7 @@ def _submit_authorized_order_unlocked(
             "weex_order_id": weex_order_id,
             "estimated_amount_u": item["valuation"]["estimated_amount_u"],
         }
-        if outcome == "RELEASED":
+        if settled["status"] == "RELEASED":
             final_leg["error_code"] = rejection_code_text
             if rejection_message_text is not None:
                 final_leg["error_message"] = rejection_message_text
@@ -1196,6 +1224,31 @@ def _submit_authorized_order_unlocked(
             "NONE" if status == "ACCEPTED" else "INSPECT_AND_RECONCILE_MANUALLY"
         ),
     }
+
+
+def _auto_group_replay(group: dict[str, Any], advisory_alerts: list[Any]) -> dict[str, Any]:
+    order_records = group["legs"]
+    statuses = {item["usage_status"] for item in order_records}
+    return {
+        "ok": True,
+        "status": next(iter(statuses)) if len(statuses) == 1 else "SUBMISSION_GROUP_PARTIAL",
+        "advisory_alerts": advisory_alerts,
+        "blocking_reasons": [],
+        "legs": order_records,
+        "next_action": "INSPECT_EXISTING_USAGE",
+    }
+
+
+def _auto_reservation_failed(exc: ValueError | StateConflictError, advisory_alerts: list[Any]) -> dict[str, Any]:
+    if isinstance(exc, StateConflictError):
+        code = "STATE_CONFLICT"
+        message = "automated-trading authorization state is unavailable or inconsistent"
+    else:
+        code = str(exc) if str(exc).isupper() else "HARD_CHECK_FAILED"
+        message = "authorization, scope, or quota check failed"
+    return _manual_fallback(
+        code=code, blocking_reasons=[{"code": code, "message": message}], advisory_alerts=advisory_alerts,
+    )
 
 
 def _output_json(payload: dict[str, Any], pretty: bool) -> None:

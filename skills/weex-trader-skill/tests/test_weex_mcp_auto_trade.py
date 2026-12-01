@@ -38,17 +38,6 @@ class AutoTradeDelegationTests(unittest.TestCase):
             "weex_mcp_auto_trade.py is missing",
         )
         self.state = mock.Mock()
-        self.state.read_delegated_submission_group.return_value = {
-            "authorization_id": "auth-1",
-            "strategy_id": "strategy-1",
-            "profile_id": "profile-1",
-            "scope_signature": "scope-signature",
-            "expires_at": 5000,
-            "submission_group_id": "group-1",
-            "usage_count": 1,
-            "usage_ids": ["usage-1"],
-            "client_order_ids": ["client-1"],
-        }
         self.request_orders = [
             {
                 "symbol": "BTCUSDT",
@@ -67,10 +56,11 @@ class AutoTradeDelegationTests(unittest.TestCase):
             authorization_id="auth-1",
             strategy_id="strategy-1",
             submission_group_id="group-1",
+            idempotency_key="idem-1",
             request_fingerprint=self.request_fingerprint,
-            usage_ids=["usage-1"],
             client_order_ids=["client-1"],
             expected_orders=self.request_orders,
+            reservation_legs=[{"leg_id": "leg-0"}],
             operation_key="spot.order.place_order",
             now_epoch=lambda: 1000,
         )
@@ -105,7 +95,9 @@ class AutoTradeDelegationTests(unittest.TestCase):
         self.gateway.call_typed_tool.return_value = {
             "structured_content": self.response, "is_error": False, "transport_meta": None,
         }
-        self.state.issue_execution_grant.return_value = mock.sentinel.issued_grant
+        self.state._reserve_and_issue_execution_grant.return_value = {
+            "replayed": False, "execution_grant": mock.sentinel.issued_grant,
+        }
         self.state.execution_grant_outcome_matches.return_value = True
 
     def execute(self, body=None):
@@ -124,14 +116,14 @@ class AutoTradeDelegationTests(unittest.TestCase):
         self.assertEqual(self.execute(), self.response)
         self.assertEqual(
             [call[0] for call in calls.mock_calls],
-            ["state.read_delegated_submission_group", "gateway.prepare_mutation",
-             "gateway.build_execution_grant", "state.issue_execution_grant",
+            ["gateway.prepare_mutation", "gateway.build_execution_grant", "state._reserve_and_issue_execution_grant",
              "gateway.call_typed_tool", "state.execution_grant_outcome_matches"],
         )
         self.gateway.call_typed_tool.assert_called_once_with(
             "trade_place_order", self.arguments, execution_grant=mock.sentinel.issued_grant,
         )
-        self.assertEqual(self.state.issue_execution_grant.call_args.kwargs["prepared"], self.prepared)
+        self.assertEqual(self.state._reserve_and_issue_execution_grant.call_args.kwargs["prepared"], self.prepared)
+        self.assertEqual(self.state._reserve_and_issue_execution_grant.call_args.kwargs["idempotency_key"], "idem-1")
         self.state.execution_grant_outcome_matches.assert_called_once_with(
             submission_group_id="group-1", grant=mock.sentinel.issued_grant,
             outcome=self.response["outcome"],
@@ -148,7 +140,70 @@ class AutoTradeDelegationTests(unittest.TestCase):
                 with mock.patch.object(self.auto, "LocalMcpGateway", return_value=self.gateway):
                     with self.assertRaises(self.auto.AutoTradeDelegationError):
                         self.delegation.execute(settings=self.settings, endpoint=self.endpoint, query={}, body=body)
-        self.state.issue_execution_grant.assert_not_called()
+        self.state._reserve_and_issue_execution_grant.assert_not_called()
+        self.gateway.call_typed_tool.assert_not_called()
+
+    def test_prepare_failure_is_proven_before_grant_or_dispatch(self) -> None:
+        from weex_mcp_gateway import McpGatewayError
+
+        self.gateway.prepare_mutation.side_effect = McpGatewayError(
+            "mcp_protocol_error", "MCP did not prepare the order."
+        )
+        with self.assertRaises(self.auto.AutoTradeDelegationError) as caught:
+            self.execute()
+        self.assertEqual(caught.exception.code, "prepare_not_sent")
+        self.state._reserve_and_issue_execution_grant.assert_not_called()
+        self.gateway.call_typed_tool.assert_not_called()
+
+    def test_gateway_and_grant_initialization_failure_is_proven_not_sent(self) -> None:
+        from weex_mcp_gateway import McpGatewayError
+        from weex_mcp_trade_compat import McpTradeCompatibilityError
+
+        mapping_error = McpTradeCompatibilityError("mapping_invalid", "The pinned trade mapping is unavailable.")
+        with mock.patch.object(self.auto, "McpTradeFacade", side_effect=mapping_error):
+            with self.assertRaises(self.auto.AutoTradeDelegationError) as caught:
+                self.execute()
+        self.assertEqual(caught.exception.code, "prepare_not_sent")
+
+        setup_error = McpGatewayError("mcp_version_mismatch", "MCP version does not match the verified contract.")
+        with mock.patch.object(self.auto, "LocalMcpGateway", side_effect=setup_error):
+            with self.assertRaises(self.auto.AutoTradeDelegationError) as caught:
+                self.delegation.execute(settings=self.settings, endpoint=self.endpoint, query={}, body=self.request_orders[0])
+        self.assertEqual(caught.exception.code, "prepare_not_sent")
+
+        self.gateway.build_execution_grant.side_effect = McpGatewayError("binding_key_required", "Binding key unavailable.")
+        with self.assertRaises(self.auto.AutoTradeDelegationError) as caught:
+            self.execute()
+        self.assertEqual(caught.exception.code, "prepare_not_sent")
+        self.state._reserve_and_issue_execution_grant.assert_not_called()
+        self.gateway.call_typed_tool.assert_not_called()
+
+    def test_credentials_replaced_before_grant_are_proven_not_sent(self) -> None:
+        self.state._reserve_and_issue_execution_grant.side_effect = ValueError(
+            "AUTHORIZATION_CREDENTIAL_REAUTHORIZATION_REQUIRED"
+        )
+        with self.assertRaises(self.auto.AutoTradeDelegationError) as caught:
+            self.execute()
+        self.assertEqual(caught.exception.code, "prepare_not_sent")
+        self.gateway.call_typed_tool.assert_not_called()
+
+    def test_grant_issue_and_dispatch_errors_cannot_be_classified_as_local_not_sent(self) -> None:
+        from weex_mcp_gateway import McpGatewayError
+
+        for method in (self.state._reserve_and_issue_execution_grant, self.gateway.call_typed_tool):
+            with self.subTest(method=method):
+                failure = McpGatewayError("mcp_protocol_error", "The durable grant or dispatch result could not be verified.")
+                method.side_effect = failure
+                with self.assertRaises(McpGatewayError) as caught:
+                    self.execute()
+                self.assertIs(caught.exception, failure)
+                method.side_effect = None
+
+    def test_atomic_replay_never_dispatches_the_new_prepared_order(self) -> None:
+        replay = {"replayed": True, "submission_group_id": "prior-group", "legs": []}
+        self.state._reserve_and_issue_execution_grant.return_value = replay
+        self.assertIsNone(self.execute())
+        self.assertEqual(self.delegation.group, replay)
         self.gateway.call_typed_tool.assert_not_called()
 
     def test_unmatched_aggregate_digest_never_yields_leg_evidence(self) -> None:
@@ -181,8 +236,8 @@ class AutoTradeDelegationTests(unittest.TestCase):
                 authorization_id="auth-1",
                 strategy_id="strategy-1",
                 submission_group_id="group-1",
+                idempotency_key="idem-1",
                 request_fingerprint=self.request_fingerprint,
-                usage_ids=["usage-1"],
                 client_order_ids=["client-1"],
                 expected_orders=[
                     {
@@ -190,12 +245,13 @@ class AutoTradeDelegationTests(unittest.TestCase):
                         "quantity": "2",
                     }
                 ],
+                reservation_legs=[{"leg_id": "leg-0"}],
                 operation_key="spot.order.place_order",
             )
 
 
 class AutoOutcomeMappingTests(unittest.TestCase):
-    def test_fixed_mcp_partial_projects_bound_rejection_without_inventing_order_id(self) -> None:
+    def test_fixed_mcp_partial_keeps_proven_acceptance_and_holds_the_rejected_leg(self) -> None:
         import weex_auto_trade_runtime as runtime
 
         result = runtime._normalize_mcp_submission_results(
@@ -235,6 +291,7 @@ class AutoOutcomeMappingTests(unittest.TestCase):
                             "request_identity": {"client_order_id": "client-1"},
                             "outcome": {"class": "accepted", "write_attempted": True},
                             "status": "accepted",
+                            "upstream_order_id": "101",
                         },
                         {
                             "index": 1,
@@ -248,10 +305,45 @@ class AutoOutcomeMappingTests(unittest.TestCase):
                 },
             },
         )
-        self.assertEqual([leg["status"] for leg in result], ["REVIEW_REQUIRED", "RELEASED"])
-        self.assertNotIn("weex_order_id", result[0])
+        self.assertEqual([leg["status"] for leg in result], ["ACCEPTED", "REVIEW_REQUIRED"])
+        self.assertEqual(result[0]["weex_order_id"], "101")
         self.assertEqual(result[1]["client_order_id"], "client-2")
-        self.assertEqual(result[1]["error_code"], "upstream_rejection")
+
+    def test_fixed_mcp_unproven_whole_rejection_holds_the_leg(self) -> None:
+        import weex_auto_trade_runtime as runtime
+
+        result = runtime._normalize_mcp_submission_results(
+            operation_key="spot.order.place_order",
+            prepared_legs=[{"leg_id": "leg-0", "client_order_id": "client-1"}],
+            response={
+                "action": "place_order", "ok": False,
+                "outcome": {"class": "definitive_rejection", "write_attempted": True, "grant_disposition": "definitive_rejection"},
+                "error": {"code": "upstream_rejection", "message": "Rejected.", "category": "upstream_rejection", "retryable": False},
+            },
+        )
+        self.assertEqual(result[0]["status"], "REVIEW_REQUIRED")
+
+    def test_fixed_mcp_whole_rejection_projects_only_a_persisted_denial_code(self) -> None:
+        import weex_auto_trade_runtime as runtime
+
+        for code, expected in ((None, "REVIEW_REQUIRED"), ("-1047", "REVIEW_REQUIRED"), ("-1044", "RELEASED")):
+            with self.subTest(code=code):
+                result = runtime._normalize_mcp_submission_results(
+                    operation_key="spot.order.bulk_order",
+                    prepared_legs=[{"leg_id": "leg-0", "client_order_id": "client-1"},
+                                   {"leg_id": "leg-1", "client_order_id": "client-2"}],
+                    response={
+                        "action": "place_batch_orders", "ok": False,
+                        "outcome": {"class": "definitive_rejection", "write_attempted": True,
+                                    "grant_disposition": "definitive_rejection"},
+                        "result": {"items": [], "counts": {"accepted": 0, "rejected": 2, "unknown": 0}},
+                        "error": {"code": "upstream_rejection", "message": "Rejected.",
+                                  "category": "upstream_rejection", "retryable": False},
+                    },
+                    proven_rejection_code=code,
+                )
+                self.assertEqual([leg["status"] for leg in result], [expected, expected])
+                self.assertEqual([leg.get("error_code") for leg in result], [code if expected == "RELEASED" else None] * 2)
 
     def test_fixed_mcp_not_sent_proof_releases_exact_bound_group(self) -> None:
         import weex_auto_trade_runtime as runtime

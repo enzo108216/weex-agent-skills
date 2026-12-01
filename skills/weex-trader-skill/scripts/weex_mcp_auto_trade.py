@@ -9,14 +9,13 @@ import json
 import time
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
 
-from weex_mcp_gateway import LocalMcpGateway
+from weex_mcp_gateway import LocalMcpGateway, McpGatewayError
 from weex_mcp_read_compat import _unwrap_gateway_result
-from weex_mcp_trade_compat import McpTradeFacade, _map_trade_arguments
+from weex_mcp_trade_compat import McpTradeCompatibilityError, McpTradeFacade, _map_trade_arguments
 
 
 _AUTO_OPERATIONS = frozenset({
@@ -37,7 +36,7 @@ class AutoTradeDelegationError(RuntimeError):
 
 
 class AutoTradeDelegation:
-    """Prepare and submit one reserved group using a durable SQLite grant."""
+    """Prepare a submission, then reserve quota and issue its SQLite grant together."""
 
     def __init__(
         self,
@@ -46,10 +45,11 @@ class AutoTradeDelegation:
         authorization_id: str,
         strategy_id: str,
         submission_group_id: str,
+        idempotency_key: str,
         request_fingerprint: str,
-        usage_ids: list[str],
         client_order_ids: list[str],
         expected_orders: list[dict[str, Any]],
+        reservation_legs: list[dict[str, Any]],
         operation_key: str,
         now_epoch: Callable[[], float] | None = None,
     ) -> None:
@@ -61,15 +61,16 @@ class AutoTradeDelegation:
                 authorization_id,
                 strategy_id,
                 submission_group_id,
+                idempotency_key,
                 request_fingerprint,
             )
         ):
             raise ValueError("delegated authorization bindings must be non-empty strings")
-        if not usage_ids or not client_order_ids or len(usage_ids) != len(client_order_ids):
+        if not client_order_ids or len(reservation_legs) != len(client_order_ids):
             raise ValueError("delegated authorization identities are incomplete")
         if (
             not isinstance(expected_orders, list)
-            or len(expected_orders) != len(usage_ids)
+            or len(expected_orders) != len(client_order_ids)
             or any(not isinstance(order, dict) for order in expected_orders)
         ):
             raise ValueError("delegated authorization orders are incomplete")
@@ -84,12 +85,15 @@ class AutoTradeDelegation:
         self.authorization_id = authorization_id
         self.strategy_id = strategy_id
         self.submission_group_id = submission_group_id
+        self.idempotency_key = idempotency_key
         self.request_fingerprint = request_fingerprint
-        self.usage_ids = list(usage_ids)
         self.client_order_ids = list(client_order_ids)
+        self._reservation_legs = deepcopy(reservation_legs)
         self._expected_orders_digest = _orders_digest(expected_orders)
         self.operation_key = operation_key
         self._now_epoch = now_epoch or time.time
+        self.group: dict[str, Any] | None = None
+        self.proven_rejection_code: str | None = None
 
     def execute(
         self,
@@ -98,7 +102,7 @@ class AutoTradeDelegation:
         endpoint: Any,
         query: dict[str, Any],
         body: dict[str, Any],
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         if getattr(endpoint, "key", None) != self.operation_key or query:
             raise AutoTradeDelegationError(
                 "execution_authorization_denied",
@@ -113,7 +117,11 @@ class AutoTradeDelegation:
                 "Delegated execution request does not match the reservation.",
             )
         product = "spot" if self.operation_key.startswith("spot.") else "contract"
-        operation = McpTradeFacade(settings=settings)._operation(product=product, endpoint=endpoint)
+        try:
+            trade_facade = McpTradeFacade(settings=settings)
+        except McpTradeCompatibilityError as exc:
+            raise AutoTradeDelegationError("prepare_not_sent", exc.message) from exc
+        operation = trade_facade._operation(product=product, endpoint=endpoint)
         arguments = _map_trade_arguments(
             operation, query=query, body=body, client_id_factory=_missing_client_id,
         )
@@ -131,62 +139,64 @@ class AutoTradeDelegation:
                 "execution_authorization_denied",
                 "Delegated execution market, mode, or client identities do not match the reservation.",
             )
-        snapshot = self.state.read_delegated_submission_group(
-            authorization_id=self.authorization_id,
-            submission_group_id=self.submission_group_id,
-            request_fingerprint=self.request_fingerprint,
-            usage_ids=self.usage_ids,
-            client_order_ids=self.client_order_ids,
-            now=datetime.fromtimestamp(self._now_epoch(), tz=UTC),
-        )
-        if (
-            snapshot.get("strategy_id") != self.strategy_id
-            or snapshot.get("profile_id") != settings.profile_id
-            or snapshot.get("usage_ids") != self.usage_ids
-            or snapshot.get("client_order_ids") != self.client_order_ids
-        ):
-            raise AutoTradeDelegationError(
-                "execution_authorization_denied",
-                "Delegated execution state binding did not match.",
-            )
-        gateway = LocalMcpGateway(
-            profile_id=settings.profile_id,
-            effective_spot_base_url=settings.spot_base_url,
-            effective_futures_base_url=settings.futures_base_url,
-            trade_enabled=True,
-            timeout_seconds=settings.timeout_seconds,
-            request_locale=settings.locale,
-            grant_consumer=self.state,
-        )
         tool = operation["direct_tool"]
-        prepared = gateway.prepare_mutation(tool, deepcopy(arguments))
-        canonical = prepared.get("canonical_arguments")
-        if (
-            prepared.get("tool_name") != tool
-            or prepared.get("market") != expected_market
-            or prepared.get("trading_mode") != "live"
-            or not isinstance(canonical, dict)
-            or canonical != arguments
-        ):
-            raise AutoTradeDelegationError(
-                "execution_authorization_denied",
-                "PreparedMutation does not match the reserved order.",
+        try:
+            gateway = LocalMcpGateway(
+                profile_id=settings.profile_id,
+                effective_spot_base_url=settings.spot_base_url,
+                effective_futures_base_url=settings.futures_base_url,
+                trade_enabled=True,
+                timeout_seconds=settings.timeout_seconds,
+                request_locale=settings.locale,
+                grant_consumer=self.state,
             )
-        grant = gateway.build_execution_grant(
-            prepared,
-            grant_id=f"auto_{self.submission_group_id}",
-            issued_at=int(self._now_epoch() * 1000),
-        )
-        issued = self.state.issue_execution_grant(
-            submission_group_id=self.submission_group_id,
-            authorization_id=self.authorization_id,
-            strategy_id=self.strategy_id,
-            profile_id=settings.profile_id,
-            request_fingerprint=self.request_fingerprint,
-            client_order_ids=self.client_order_ids,
-            grant=grant,
-            prepared=prepared,
-        )
+            prepared = gateway.prepare_mutation(tool, deepcopy(arguments))
+            canonical = prepared.get("canonical_arguments")
+            if (
+                prepared.get("tool_name") != tool
+                or prepared.get("market") != expected_market
+                or prepared.get("trading_mode") != "live"
+                or not isinstance(canonical, dict)
+                or canonical != arguments
+            ):
+                raise AutoTradeDelegationError(
+                    "execution_authorization_denied",
+                    "PreparedMutation does not match the reserved order.",
+                )
+            grant = gateway.build_execution_grant(
+                prepared,
+                grant_id=f"auto_{self.submission_group_id}",
+                issued_at=int(self._now_epoch() * 1000),
+            )
+        except (McpGatewayError, ValueError) as exc:
+            # Gateway setup and prepare may read; the grant has not been issued.
+            message = exc.message if isinstance(exc, McpGatewayError) else "The Local MCP mutation could not be prepared."
+            raise AutoTradeDelegationError("prepare_not_sent", message) from exc
+        try:
+            group = self.state._reserve_and_issue_execution_grant(
+                submission_group_id=self.submission_group_id,
+                authorization_id=self.authorization_id,
+                strategy_id=self.strategy_id,
+                profile_id=settings.profile_id,
+                idempotency_key=self.idempotency_key,
+                request_fingerprint=self.request_fingerprint,
+                client_order_ids=self.client_order_ids,
+                legs=self._reservation_legs,
+                grant=grant,
+                prepared=prepared,
+                now_epoch=self._now_epoch,
+            )
+        except ValueError as exc:
+            if str(exc) != "AUTHORIZATION_CREDENTIAL_REAUTHORIZATION_REQUIRED":
+                raise
+            # The state checks this binding before inserting any grant.
+            raise AutoTradeDelegationError(
+                "prepare_not_sent", "The saved credentials changed before an execution grant was issued.",
+            ) from exc
+        self.group = group
+        if group["replayed"]:
+            return None
+        issued = group["execution_grant"]
         unwrapped = _unwrap_gateway_result(
             gateway.call_typed_tool(tool, canonical, execution_grant=issued),
         )
@@ -195,13 +205,18 @@ class AutoTradeDelegation:
                 "execution_outcome_unverified", "MCP did not return a verified mutation result.",
             )
         payload, _transport_meta = unwrapped
+        outcome = payload.get("outcome") if isinstance(payload, dict) else None
         if not isinstance(payload, dict) or not self.state.execution_grant_outcome_matches(
             submission_group_id=self.submission_group_id,
             grant=issued,
-            outcome=payload.get("outcome"),
+            outcome=outcome,
         ):
             raise AutoTradeDelegationError(
                 "execution_outcome_unverified", "MCP outcome does not match the durable execution grant.",
+            )
+        if isinstance(outcome, dict) and outcome.get("class") == "definitive_rejection":
+            self.proven_rejection_code = self.state._proven_rejection_code(
+                submission_group_id=self.submission_group_id, grant=issued,
             )
         return payload
 

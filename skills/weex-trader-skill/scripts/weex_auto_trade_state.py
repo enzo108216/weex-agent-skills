@@ -14,7 +14,7 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -73,6 +73,7 @@ _AUTO_GRANT_OUTCOMES = {
 }
 _AUTO_GRANT_TERMINAL_STATES = frozenset(entry[2] for entry in _AUTO_GRANT_OUTCOMES.values())
 _AUTO_GRANT_BINDING_FIELDS = ("grant_id", "principal_id", "account_binding_id", "tool_name")
+_PREWRITE_DENIAL_CODES = frozenset({"-1044", "-1046", "-1049", "-1052", "-1056", "-1060"})
 _OFFICIAL_USAGE_EVIDENCE_SOURCES = frozenset(
     {
         "WEEX_SPOT_ORDER_ACCEPTED",
@@ -202,6 +203,21 @@ class StateMigrationRequiredError(StateConflictError):
     """Raised when an existing database requires explicit schema migration."""
 
     code = "MIGRATION_REQUIRED"
+
+
+class StateRestoreAccountBindingError(StateConflictError):
+    """The candidate snapshot has unresolved usage that cannot be safely installed."""
+
+    code = "RESTORE_ACCOUNT_BINDING_UNAVAILABLE"
+
+    def __init__(self, *, snapshot_id: str, database_schema_version: int, unbound_usage_count: int) -> None:
+        super().__init__(
+            "The snapshot contains unresolved usage without a verifiable original account binding or zero-send proof. "
+            "The current ledger and selected snapshot were retained; automatic trading remains paused."
+        )
+        self.snapshot_id = snapshot_id
+        self.database_schema_version = database_schema_version
+        self.unbound_usage_count = unbound_usage_count
 
 
 SCHEMA_V1 = """
@@ -939,12 +955,6 @@ class AutoTradeState:
                 _verify_snapshot_record(source_snapshot_path, record)
                 self.health_check(full=True)
 
-                preserved_dir = snapshots_dir / "preserved"
-                _ensure_owner_only_directory(preserved_dir)
-                preserved_name = f"pre-restore-{snapshot_id}-{uuid.uuid4().hex}.sqlite3"
-                preserved_path = preserved_dir / preserved_name
-                self._backup_active_database(preserved_path)
-
                 descriptor = os.open(
                     temp_restore_path,
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL,
@@ -965,6 +975,19 @@ class AutoTradeState:
                 with closing(restored_state._connect()) as restored_connection:
                     _migrate_schema(restored_connection, record["database_schema_version"])
                     _validate_connection(restored_connection, full=True)
+                    unbound_usage_count = _unbound_restore_usage_count(restored_connection)
+                    if unbound_usage_count:
+                        raise StateRestoreAccountBindingError(
+                            snapshot_id=snapshot_id, database_schema_version=record["database_schema_version"],
+                            unbound_usage_count=unbound_usage_count,
+                        )
+
+                preserved_dir = snapshots_dir / "preserved"
+                _ensure_owner_only_directory(preserved_dir)
+                preserved_name = f"pre-restore-{snapshot_id}-{uuid.uuid4().hex}.sqlite3"
+                preserved_path = preserved_dir / preserved_name
+                self._backup_active_database(preserved_path)
+
                 revoked_count, pending_count, review_count = (
                     restored_state._apply_restore_safety(
                         snapshot_id=snapshot_id,
@@ -1379,12 +1402,13 @@ class AutoTradeState:
         *,
         strategy_id: str,
         scope: dict[str, Any],
+        credential_fingerprint: str | None = None,
         now: datetime | None = None,
         request_ttl_seconds: int = DEFAULT_REQUEST_TTL_SECONDS,
     ) -> dict[str, Any]:
         strategy_id = _required_text(strategy_id, "strategy_id")
         normalized_scope = normalize_scope(scope)
-        scope_signature = _scope_signature(normalized_scope)
+        scope_signature = _scope_signature(normalized_scope, credential_fingerprint=credential_fingerprint)
         current = _coerce_now(now)
         current_text = _format_time(current)
         if isinstance(request_ttl_seconds, bool) or not isinstance(request_ttl_seconds, int):
@@ -1526,6 +1550,7 @@ class AutoTradeState:
         request_id: str,
         scope_signature: str,
         confirm_live: bool,
+        credential_fingerprint: str | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         strategy_id = _required_text(strategy_id, "strategy_id")
@@ -1559,6 +1584,7 @@ class AutoTradeState:
                     raise ValueError("SCOPE_MISMATCH")
                 if _has_deprecated_expanded_scope(request):
                     raise ValueError("AUTHORIZATION_SCOPE_REAUTHORIZATION_REQUIRED")
+                _verify_scope_credential_binding(request, credential_fingerprint)
                 _expire_owner_records(
                     connection,
                     owner_key=strategy["owner_key"],
@@ -1680,6 +1706,18 @@ class AutoTradeState:
             raise
         except (OSError, sqlite3.Error) as exc:
             raise StateConflictError("unable to grant automated-trading authorization") from exc
+
+    def require_authorization_credential_binding(
+        self, *, strategy_id: str, authorization_id: str, credential_fingerprint: str,
+    ) -> None:
+        credential_fingerprint = _required_text(credential_fingerprint, "credential_fingerprint")
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT * FROM authorizations WHERE authorization_id = ?", (authorization_id,),
+            ).fetchone()
+        if row is None or row["strategy_id"] != strategy_id:
+            raise ValueError("STRATEGY_AUTHORIZATION_MISMATCH")
+        _verify_scope_credential_binding(row, credential_fingerprint)
 
     def get_authorization_request(
         self,
@@ -2113,6 +2151,7 @@ class AutoTradeState:
         legs: list[dict[str, Any]],
         request_fingerprint: str | None = None,
         now: datetime | None = None,
+        _execution: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Atomically reserve quota and create client-order mappings for every leg."""
         strategy_id = _required_text(strategy_id, "strategy_id")
@@ -2195,11 +2234,19 @@ class AutoTradeState:
             )
         normalized_legs.sort(key=lambda item: item["leg_index"])
         current_text = _format_time(_coerce_now(now))
+        client_order_ids = _execution["client_order_ids"] if _execution is not None else None
+        if client_order_ids is not None and (
+            len(client_order_ids) != len(normalized_legs) or len(set(client_order_ids)) != len(client_order_ids)
+        ):
+            raise ValueError("DELEGATED_SUBMISSION_GROUP_MISMATCH")
         self._assert_automatic_trading_enabled()
 
         try:
             with closing(self._connect()) as connection:
                 connection.execute("BEGIN IMMEDIATE")
+                if _execution is not None:
+                    now_epoch = _execution["now_epoch"]()
+                    current_text = _format_time(datetime.fromtimestamp(now_epoch, tz=UTC))
                 self._assert_automatic_trading_enabled()
                 strategy = connection.execute(
                     "SELECT * FROM strategies WHERE strategy_id = ?",
@@ -2309,17 +2356,17 @@ class AutoTradeState:
                 if _exact_decimal_sum(accepted, reserved, group_amount) > max_total:
                     raise ValueError("TOTAL_LIMIT_EXCEEDED")
 
-                group_id = "grp_" + uuid.uuid4().hex
+                group_id = _execution["submission_group_id"] if _execution is not None else "grp_" + uuid.uuid4().hex
                 remaining_before_group = _exact_decimal_sum(max_total, -accepted, -reserved)
                 consumed_in_group = Decimal("0")
                 created_pairs: list[tuple[str, str]] = []
-                for leg in normalized_legs:
+                for index, leg in enumerate(normalized_legs):
                     amount = Decimal(leg["estimated_amount_u"])
                     quota_before = _exact_decimal_sum(remaining_before_group, -consumed_in_group)
                     quota_after = _exact_decimal_sum(quota_before, -amount)
                     usage_id = "use_" + uuid.uuid4().hex
                     auto_trade_order_id = "ord_" + uuid.uuid4().hex
-                    client_order_id = "wxa_" + uuid.uuid4().hex[:24]
+                    client_order_id = client_order_ids[index] if client_order_ids is not None else "wxa_" + uuid.uuid4().hex[:24]
                     connection.execute(
                         """
                         INSERT INTO authorization_usage (
@@ -2452,6 +2499,15 @@ class AutoTradeState:
                     ).fetchone()
                     results.append(_order_result(order, usage, authorization))
                 _validate_business_invariants(connection)
+                issued = None
+                if _execution is not None:
+                    issued = self._insert_execution_grant(
+                        connection, submission_group_id=group_id, authorization_id=authorization_id,
+                        strategy_id=strategy_id, profile_id=_execution["profile_id"],
+                        request_fingerprint=normalized_request_fingerprint, client_order_ids=client_order_ids,
+                        grant=_execution["grant"], artifact=_execution["artifact"], runtime=_execution["runtime"],
+                        now=int(_execution["now_epoch"]() * 1_000),
+                    )
                 connection.execute("COMMIT")
                 return {
                     "ok": True,
@@ -2459,6 +2515,7 @@ class AutoTradeState:
                     "submission_group_id": group_id,
                     "replayed": False,
                     "legs": results,
+                    **({"execution_grant": issued} if issued is not None else {}),
                 }
         except (ValueError, StateConflictError):
             raise
@@ -2615,6 +2672,35 @@ class AutoTradeState:
         grant: Any, prepared: Mapping[str, Any],
     ) -> Any:
         """Issue one grant for an existing reserved submission group without claiming it."""
+        artifact, runtime = self._validate_execution_grant(grant=grant, prepared=prepared, profile_id=profile_id)
+        _required_sha256(request_fingerprint, "request_fingerprint")
+        with self._auto_grant_transaction() as connection:
+            return self._insert_execution_grant(
+                connection, submission_group_id=submission_group_id, authorization_id=authorization_id,
+                strategy_id=strategy_id, profile_id=profile_id, request_fingerprint=request_fingerprint,
+                client_order_ids=client_order_ids, grant=grant, artifact=artifact, runtime=runtime, now=grant.issued_at,
+            )
+
+    def _reserve_and_issue_execution_grant(
+        self, *, submission_group_id: str, authorization_id: str, strategy_id: str,
+        profile_id: str, idempotency_key: str, request_fingerprint: str, client_order_ids: list[str],
+        legs: list[dict[str, Any]], grant: Any, prepared: Mapping[str, Any], now_epoch: Callable[[], float],
+    ) -> dict[str, Any]:
+        """Commit the prepared group's reservation and issued grant together."""
+        artifact, runtime = self._validate_execution_grant(grant=grant, prepared=prepared, profile_id=profile_id)
+        if grant.grant_id != f"auto_{submission_group_id}":
+            raise ValueError("DELEGATED_SUBMISSION_GROUP_MISMATCH")
+        return self.prepare_submission_group(
+            strategy_id=strategy_id, authorization_id=authorization_id, idempotency_key=idempotency_key,
+            legs=legs, request_fingerprint=request_fingerprint,
+            _execution={
+                "submission_group_id": submission_group_id, "profile_id": profile_id, "client_order_ids": client_order_ids,
+                "grant": grant, "artifact": artifact, "runtime": runtime, "now_epoch": now_epoch,
+            },
+        )
+
+    @staticmethod
+    def _validate_execution_grant(*, grant: Any, prepared: Mapping[str, Any], profile_id: str) -> tuple[Any, Any]:
         from weex_order_intent_state import _default_runtime_models, _rehydrate_prepared
 
         runtime = _default_runtime_models()
@@ -2630,38 +2716,46 @@ class AutoTradeState:
             raise ValueError("DELEGATED_EXECUTION_GRANT_INVALID")
         artifact = _rehydrate_prepared({"prepared_mutation": dict(prepared)}, runtime)
         _require_auto_grant_artifact(grant, artifact)
-        _required_sha256(request_fingerprint, "request_fingerprint")
-        with self._auto_grant_transaction() as connection:
-            authorization, bound_clients = _reserved_auto_grant_group(
-                connection, submission_group_id=submission_group_id, authorization_id=authorization_id,
-                strategy_id=strategy_id, profile_id=profile_id,
-                request_fingerprint=request_fingerprint, artifact=artifact,
-            )
-            if client_order_ids != bound_clients:
-                raise ValueError("DELEGATED_SUBMISSION_GROUP_MISMATCH")
-            self._assert_automatic_trading_enabled()
-            if _auto_grant_inactive_reason(authorization, grant.issued_at) is not None:
-                raise ValueError("AUTHORIZATION_NOT_ACTIVE")
-            expires_at = min(grant.expires_at, artifact.expires_at, _auto_grant_expiry(authorization))
-            issued = replace(grant, expires_at=expires_at)
-            runtime.IssuedGrant(grant=issued, prepared_mutation=artifact, confirmed_at=issued.issued_at)
-            connection.execute(
-                """
-                INSERT INTO auto_execution_grants (
-                    submission_group_id, authorization_id, strategy_id, request_fingerprint,
-                    grant_id, principal_id, account_binding_id, credential_fingerprint, tool_name,
-                    prepared_artifact_digest, execution_binding_digest, prepared_json,
-                    issued_at, expires_at, state
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ISSUED')
-                """,
-                (
-                    submission_group_id, authorization_id, strategy_id, request_fingerprint,
-                    issued.grant_id, issued.principal_id, issued.account_binding_id,
-                    issued.credential_fingerprint, issued.tool_name, issued.prepared_artifact_digest,
-                    issued.execution_binding_digest, _canonical_grant_json(artifact.to_dict()),
-                    issued.issued_at, issued.expires_at,
-                ),
-            )
+        return artifact, runtime
+
+    def _insert_execution_grant(
+        self, connection: sqlite3.Connection, *, submission_group_id: str, authorization_id: str,
+        strategy_id: str, profile_id: str, request_fingerprint: str, client_order_ids: list[str],
+        grant: Any, artifact: Any, runtime: Any, now: int,
+    ) -> Any:
+        authorization, usages = _reserved_auto_grant_group(
+            connection, submission_group_id=submission_group_id, authorization_id=authorization_id,
+            strategy_id=strategy_id, profile_id=profile_id,
+            request_fingerprint=request_fingerprint, artifact=artifact,
+        )
+        _verify_scope_credential_binding(authorization, artifact.credential_fingerprint)
+        if client_order_ids != [usage["client_order_id"] for usage in usages]:
+            raise ValueError("DELEGATED_SUBMISSION_GROUP_MISMATCH")
+        self._assert_automatic_trading_enabled()
+        if _auto_grant_inactive_reason(authorization, now) is not None:
+            raise ValueError("AUTHORIZATION_NOT_ACTIVE")
+        expires_at = min(grant.expires_at, artifact.expires_at, _auto_grant_expiry(authorization))
+        if not grant.issued_at <= now < expires_at:
+            raise ValueError("DELEGATED_EXECUTION_GRANT_EXPIRED")
+        issued = replace(grant, expires_at=expires_at)
+        runtime.IssuedGrant(grant=issued, prepared_mutation=artifact, confirmed_at=issued.issued_at)
+        connection.execute(
+            """
+            INSERT INTO auto_execution_grants (
+                submission_group_id, authorization_id, strategy_id, request_fingerprint,
+                grant_id, principal_id, account_binding_id, credential_fingerprint, tool_name,
+                prepared_artifact_digest, execution_binding_digest, prepared_json,
+                issued_at, expires_at, state
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ISSUED')
+            """,
+            (
+                submission_group_id, authorization_id, strategy_id, request_fingerprint,
+                issued.grant_id, issued.principal_id, issued.account_binding_id,
+                issued.credential_fingerprint, issued.tool_name, issued.prepared_artifact_digest,
+                issued.execution_binding_digest, _canonical_grant_json(artifact.to_dict()),
+                issued.issued_at, issued.expires_at,
+            ),
+        )
         return issued
 
     def load(self, *, grant_id: str, principal_id: str, account_binding_id: str, tool_name: str) -> Any:
@@ -2697,6 +2791,7 @@ class AutoTradeState:
                 profile_id=row["principal_id"], request_fingerprint=row["request_fingerprint"],
                 artifact=issued.prepared_mutation,
             )
+            _verify_scope_credential_binding(authorization, issued.prepared_mutation.credential_fingerprint)
             reason = _auto_grant_inactive_reason(authorization, now)
             if reason is None and now >= issued.prepared_mutation.expires_at:
                 reason = "prepared_expired"
@@ -2754,6 +2849,78 @@ class AutoTradeState:
                 (terminal_state, outcome_digest, grant_id),
             )
 
+    def finalize_proven_rejection(
+        self, *, grant_id: str, principal_id: str, account_binding_id: str, tool_name: str,
+        claim_id: str, terminal_state: str, outcome_digest: str, rejection_proof: dict[str, str],
+    ) -> None:
+        """Settle the exact claimed cohort for a denial proven by the pinned MCP runtime."""
+        from weex_mcp_gateway import load_persisted_grant_models
+
+        code = _prewrite_denial_code(rejection_proof)
+        if code is None or terminal_state != "DEFINITIVE_REJECTION" or outcome_digest != _definitive_rejection_digest():
+            raise ValueError("DELEGATED_REJECTION_PROOF_INVALID")
+        runtime = load_persisted_grant_models(expected_version="0.3.21")
+        with self._auto_grant_transaction() as connection:
+            row = _bound_auto_grant(connection, grant_id, principal_id, account_binding_id, tool_name)
+            if not claim_id or row["claim_id"] != claim_id or not _has_valid_grant_claim(row):
+                raise ValueError("DELEGATED_EXECUTION_GRANT_MISMATCH")
+            terminal = row["state"] == terminal_state and row["outcome_digest"] == outcome_digest
+            if not terminal and row["state"] != "CLAIMED":
+                raise ValueError("DELEGATED_EXECUTION_GRANT_NOT_CLAIMED")
+            authorization, usages = _proven_rejection_group(connection, row, runtime, terminal=terminal)
+            if terminal:
+                if _recorded_prewrite_denial(connection, usages) != code:
+                    raise ValueError("DELEGATED_REJECTION_PROOF_MISMATCH")
+                return
+            reserved = _stored_decimal(authorization["reserved_amount_u"], positive=False)
+            now_text = _utc_now()
+            for usage in usages:
+                amount = _stored_decimal(usage["estimated_amount_u"], positive=True)
+                reserved = _exact_decimal_sum(reserved, -amount)
+                connection.execute(
+                    "UPDATE authorization_usage SET status = 'RELEASED', updated_at = ?, resolved_at = ? WHERE usage_id = ?",
+                    (now_text, now_text, usage["usage_id"]),
+                )
+                _append_event(
+                    connection, strategy_id=usage["strategy_id"], authorization_id=usage["authorization_id"],
+                    usage_id=usage["usage_id"], auto_trade_order_id=usage["auto_trade_order_id"],
+                    event_type="USAGE_RELEASED", occurred_at=now_text, severity="EXCEPTION",
+                    payload={
+                        "status": "RELEASED", "error_code": code,
+                        "rejection_proof": dict(rejection_proof), "estimated_amount_u": usage["estimated_amount_u"],
+                        "accepted_amount_u": authorization["accepted_amount_u"], "reserved_amount_u": _decimal_text(reserved),
+                    },
+                )
+            connection.execute(
+                "UPDATE authorizations SET reserved_amount_u = ?, updated_at = ? WHERE authorization_id = ?",
+                (_decimal_text(reserved), now_text, row["authorization_id"]),
+            )
+            connection.execute(
+                "UPDATE auto_execution_grants SET state = ?, outcome_digest = ? WHERE grant_id = ?",
+                (terminal_state, outcome_digest, grant_id),
+            )
+            _validate_business_invariants(connection)
+
+    def _proven_rejection_code(self, *, submission_group_id: str, grant: Any) -> str | None:
+        from weex_order_intent_state import IntentStateError, _default_runtime_models
+
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            row = connection.execute(
+                "SELECT * FROM auto_execution_grants WHERE submission_group_id = ?", (submission_group_id,),
+            ).fetchone()
+            if (
+                row is None or row["state"] != "DEFINITIVE_REJECTION"
+                or row["outcome_digest"] != _definitive_rejection_digest()
+                or not _has_valid_grant_claim(row) or not _matches_persisted_auto_grant(row, grant)
+            ):
+                return None
+            try:
+                _, usages = _proven_rejection_group(connection, row, _default_runtime_models(), terminal=True)
+                return _recorded_prewrite_denial(connection, usages)
+            except (IntentStateError, KeyError, TypeError, ValueError):
+                return None
+
     def recover(self, *, grant_id: str, principal_id: str, account_binding_id: str, tool_name: str, now: int) -> Any:
         from weex_order_intent_state import _default_runtime_models
 
@@ -2774,8 +2941,10 @@ class AutoTradeState:
         return result
 
     def recover_interrupted_grants(self) -> None:
-        """Hold unresolved legs after an interrupted grant or incomplete result projection."""
+        """Settle proven zero-send groups and hold other interrupted usage."""
         with self.operation_lock(), self._auto_grant_transaction() as connection:
+            now_text = _utc_now()
+            _recover_not_sent_usage(connection, now_text=now_text)
             connection.execute(
                 "UPDATE auto_execution_grants SET state = 'REVIEW_REQUIRED', outcome_digest = ? WHERE state = 'CLAIMED'",
                 (_unfinalized_auto_grant_digest(),),
@@ -2790,7 +2959,7 @@ class AutoTradeState:
                       AND grant.strategy_id = authorization_usage.strategy_id
                 )
                 """,
-                (_utc_now(),),
+                (now_text,),
             )
 
     def execution_grant_outcome_matches(self, *, submission_group_id: str, grant: Any, outcome: Mapping[str, Any]) -> bool:
@@ -2808,10 +2977,7 @@ class AutoTradeState:
             row is not None
             and row["state"] == expected[2]
             and row["outcome_digest"] == _auto_grant_digest(dict(outcome))
-            and all(row[field] == getattr(grant, field, None) for field in (
-                *_AUTO_GRANT_BINDING_FIELDS, "prepared_artifact_digest", "execution_binding_digest",
-                "credential_fingerprint", "issued_at", "expires_at",
-            ))
+            and _matches_persisted_auto_grant(row, grant)
         )
 
     def get_submission_group_by_idempotency(
@@ -2821,20 +2987,24 @@ class AutoTradeState:
         idempotency_key: str,
         request_fingerprint: str,
         legacy_legs: list[dict[str, Any]] | None = None,
+        strategy_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Read a prior group before volatile checks so replay cannot create a duplicate."""
         authorization_id = _required_text(authorization_id, "authorization_id")
         idempotency_key = _required_text(idempotency_key, "idempotency_key")
         request_fingerprint = _required_sha256(request_fingerprint, "request_fingerprint")
+        if strategy_id is not None:
+            strategy_id = _required_text(strategy_id, "strategy_id")
         try:
             with closing(self._connect()) as connection:
                 usages = connection.execute(
                     """
                     SELECT * FROM authorization_usage
                     WHERE authorization_id = ? AND idempotency_key = ?
+                      AND (? IS NULL OR strategy_id = ?)
                     ORDER BY leg_index, usage_id
                     """,
-                    (authorization_id, idempotency_key),
+                    (authorization_id, idempotency_key, strategy_id, strategy_id),
                 ).fetchall()
                 if not usages:
                     return None
@@ -2851,8 +3021,8 @@ class AutoTradeState:
                     "SELECT * FROM authorizations WHERE authorization_id = ?",
                     (authorization_id,),
                 ).fetchone()
-                if authorization is None:
-                    raise StateConflictError("submission group has no authorization")
+                if authorization is None or (strategy_id is not None and authorization["strategy_id"] != strategy_id):
+                    raise StateConflictError("submission group has no matching authorization")
                 results: list[dict[str, Any]] = []
                 for index, usage in enumerate(usages):
                     order = connection.execute(
@@ -2886,6 +3056,7 @@ class AutoTradeState:
         error_code: str | None = None,
         error_message: str | None = None,
         now: datetime | None = None,
+        require_unissued: bool = False,
     ) -> dict[str, Any]:
         usage_id = _required_text(usage_id, "usage_id")
         if outcome not in {"ACCEPTED", "RELEASED", "REVIEW_REQUIRED"}:
@@ -2908,6 +3079,18 @@ class AutoTradeState:
                 ).fetchone()
                 if authorization is None:
                     raise StateConflictError("usage has no authorization")
+                if require_unissued and outcome == "RELEASED":
+                    group_id = usage["submission_group_id"]
+                    has_execution_evidence = connection.execute(
+                        """
+                        SELECT EXISTS (SELECT 1 FROM auto_execution_grants WHERE submission_group_id = ?)
+                            OR EXISTS (SELECT 1 FROM auto_trade_orders
+                                       WHERE submission_group_id = ? AND weex_order_id IS NOT NULL)
+                        """,
+                        (group_id, group_id),
+                    ).fetchone()[0]
+                    if has_execution_evidence:
+                        outcome = "REVIEW_REQUIRED"
                 if usage["status"] == outcome:
                     result = _usage_result(usage, authorization)
                     connection.execute("COMMIT")
@@ -3267,6 +3450,9 @@ class AutoTradeState:
                     )
                     connection.execute("COMMIT")
                     return result
+                if outcome == "RELEASED":
+                    # An unbound lookup cannot release a reservation on the original account.
+                    raise ValueError("AUTHORIZATION_CREDENTIAL_REAUTHORIZATION_REQUIRED")
                 if usage["status"] not in {"RESERVED", "REVIEW_REQUIRED"}:
                     raise ValueError("USAGE_STATE_CONFLICT")
                 if normalized_order_id is not None:
@@ -3549,6 +3735,16 @@ class AutoTradeState:
         if usage is None or authorization is None:
             raise StateConflictError("order ownership chain is incomplete")
         return _order_result(order, usage, authorization)
+
+    def get_order_reconciliation_binding(self, *, usage_id: str) -> dict[str, str] | None:
+        """Return the original bound account and route for a local, claimed order read."""
+        usage_id = _required_text(usage_id, "usage_id")
+        try:
+            with closing(self._connect()) as connection:
+                connection.execute("BEGIN")
+                return _order_reconciliation_binding(connection, usage_id=usage_id)
+        except (OSError, sqlite3.Error) as exc:
+            raise StateConflictError("unable to read the automated-trading reconciliation binding") from exc
 
     def record_manual_fallback(
         self,
@@ -4621,6 +4817,36 @@ def _unfinalized_auto_grant_digest() -> str:
     return _auto_grant_digest({"class": "unknown", "write_attempted": True, "grant_disposition": "review_required"})
 
 
+def _definitive_rejection_digest() -> str:
+    return _auto_grant_digest({
+        "class": "definitive_rejection", "write_attempted": True, "grant_disposition": "definitive_rejection",
+    })
+
+
+def _prewrite_denial_code(proof: Any) -> str | None:
+    if (
+        not isinstance(proof, dict) or set(proof) != {"version", "kind", "upstream_code"}
+        or proof["version"] != "1" or proof["kind"] != "upstream_prewrite_denial"
+    ):
+        return None
+    code = proof["upstream_code"]
+    return code if isinstance(code, str) and code in _PREWRITE_DENIAL_CODES else None
+
+
+def _has_valid_grant_claim(row: sqlite3.Row) -> bool:
+    return bool(
+        isinstance(row["claim_id"], str) and row["claim_id"] and type(row["claimed_at"]) is int
+        and row["issued_at"] <= row["claimed_at"] < row["expires_at"]
+    )
+
+
+def _matches_persisted_auto_grant(row: sqlite3.Row, grant: Any) -> bool:
+    return all(row[field] == getattr(grant, field, None) for field in (
+        *_AUTO_GRANT_BINDING_FIELDS, "prepared_artifact_digest", "execution_binding_digest",
+        "credential_fingerprint", "issued_at", "expires_at",
+    ))
+
+
 def _auto_grant_expiry(authorization: sqlite3.Row) -> int:
     return (_parse_time(authorization["expires_at"]) - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(milliseconds=1)
 
@@ -4662,21 +4888,29 @@ def _bound_auto_grant(
     return row
 
 
-def _decode_issued_auto_grant(row: sqlite3.Row, runtime: Any) -> Any:
+def _decode_stored_auto_grant(row: sqlite3.Row, runtime: Any) -> tuple[Any, Any]:
     from weex_order_intent_state import _rehydrate_prepared
 
-    if row["state"] != "ISSUED":
-        raise ValueError("DELEGATED_EXECUTION_GRANT_NOT_ISSUED")
     artifact = _rehydrate_prepared({"prepared_mutation": json.loads(row["prepared_json"])}, runtime)
     grant = runtime.ExecutionGrant(
         **{field: row[field] for field in _AUTO_GRANT_BINDING_FIELDS},
         state=row["state"], credential_fingerprint=row["credential_fingerprint"],
         prepared_artifact_digest=row["prepared_artifact_digest"], execution_binding_digest=row["execution_binding_digest"],
         issued_at=row["issued_at"], expires_at=row["expires_at"], claim_id=row["claim_id"],
+        terminal_state=row["state"] if row["state"] in _AUTO_GRANT_TERMINAL_STATES else None,
         outcome_digest=row["outcome_digest"],
     )
     _require_auto_grant_artifact(grant, artifact)
-    if grant.claim_id is not None or grant.outcome_digest is not None or grant.expires_at > artifact.expires_at:
+    if grant.expires_at > artifact.expires_at:
+        raise ValueError("DELEGATED_EXECUTION_GRANT_INVALID")
+    return grant, artifact
+
+
+def _decode_issued_auto_grant(row: sqlite3.Row, runtime: Any) -> Any:
+    if row["state"] != "ISSUED":
+        raise ValueError("DELEGATED_EXECUTION_GRANT_NOT_ISSUED")
+    grant, artifact = _decode_stored_auto_grant(row, runtime)
+    if grant.claim_id is not None or grant.outcome_digest is not None:
         raise ValueError("DELEGATED_EXECUTION_GRANT_INVALID")
     return runtime.IssuedGrant(grant=grant, prepared_mutation=artifact, confirmed_at=grant.issued_at)
 
@@ -4684,7 +4918,8 @@ def _decode_issued_auto_grant(row: sqlite3.Row, runtime: Any) -> Any:
 def _reserved_auto_grant_group(
     connection: sqlite3.Connection, *, submission_group_id: str, authorization_id: str,
     strategy_id: str, profile_id: str, request_fingerprint: str, artifact: Any,
-) -> tuple[sqlite3.Row, list[str]]:
+    recovering_not_sent: bool = False, reviewing_history: bool = False,
+) -> tuple[sqlite3.Row, list[sqlite3.Row]]:
     authorization = connection.execute(
         """
         SELECT a.*, s.profile_id, s.status AS strategy_status, s.owner_key AS strategy_owner_key,
@@ -4729,7 +4964,7 @@ def _reserved_auto_grant_group(
         raise ValueError("DELEGATED_SUBMISSION_GROUP_MISMATCH")
     usages = connection.execute(
         """
-        SELECT u.*, o.client_order_id, o.weex_order_id, o.side, o.order_type, o.quantity, o.price
+        SELECT u.*, o.auto_trade_order_id, o.client_order_id, o.weex_order_id, o.side, o.order_type, o.quantity, o.price
         FROM authorization_usage AS u LEFT JOIN auto_trade_orders AS o
           ON o.usage_id = u.usage_id AND o.authorization_id = u.authorization_id
          AND o.strategy_id = u.strategy_id AND o.submission_group_id = u.submission_group_id
@@ -4747,7 +4982,9 @@ def _reserved_auto_grant_group(
     accepted = _stored_decimal(authorization["accepted_amount_u"], positive=False)
     group_total = Decimal("0")
     allowed_symbols = set(authorization["symbols_csv"].split(","))
-    client_ids = []
+    statuses = {"RESERVED", "REVIEW_REQUIRED", "RELEASED"} if recovering_not_sent or reviewing_history else {"RESERVED"}
+    if reviewing_history:
+        statuses.add("ACCEPTED")
     for usage, leg in zip(usages, legs, strict=True):
         if tool_name == "trade_place_tp_sl":
             order_type = leg.get("plan_type")
@@ -4759,7 +4996,7 @@ def _reserved_auto_grant_group(
             client_id = leg.get("client_algo_id")
         elif tool_name == "trade_place_conditional_order":
             leg_type = "CONDITIONAL"
-            order_type, side, raw_price = leg.get("order_type"), leg.get("side"), leg.get("price")
+            order_type, side, raw_price = leg.get("conditional_type"), leg.get("side"), leg.get("price")
             client_id = leg.get("client_algo_id")
         else:
             leg_type = "BATCH_CHILD" if len(legs) > 1 else "PRIMARY"
@@ -4772,7 +5009,7 @@ def _reserved_auto_grant_group(
             usage["strategy_id"] != strategy_id,
             usage["owner_key"] != authorization["owner_key"],
             usage["request_fingerprint"] != request_fingerprint,
-            usage["status"] != "RESERVED",
+            usage["status"] not in statuses,
             usage["module"] != market.upper(),
             usage["symbol"] != leg.get("symbol", arguments.get("symbol")),
             usage["leg_type"] != leg_type,
@@ -4781,7 +5018,7 @@ def _reserved_auto_grant_group(
             usage["quantity"] != quantity,
             usage["price"] != price,
             not isinstance(client_id, str) or not client_id or usage["client_order_id"] != client_id,
-            usage["weex_order_id"] is not None,
+            not reviewing_history and usage["weex_order_id"] is not None,
         )):
             raise ValueError("DELEGATED_SUBMISSION_GROUP_MISMATCH")
         amount = _stored_decimal(usage["estimated_amount_u"], positive=True)
@@ -4791,11 +5028,193 @@ def _reserved_auto_grant_group(
             or amount > max_single
         ):
             raise ValueError("SCOPE_MISMATCH")
-        group_total = _exact_decimal_sum(group_total, amount)
-        client_ids.append(client_id)
-    if group_total > reserved or _exact_decimal_sum(accepted, reserved) > total:
+        if usage["status"] != "RELEASED":
+            group_total = _exact_decimal_sum(group_total, amount)
+    if (not reviewing_history and group_total > reserved) or _exact_decimal_sum(accepted, reserved) > total:
         raise ValueError("TOTAL_LIMIT_EXCEEDED")
-    return authorization, client_ids
+    return authorization, usages
+
+
+def _proven_rejection_group(
+    connection: sqlite3.Connection, row: sqlite3.Row, runtime: Any, *, terminal: bool,
+) -> tuple[sqlite3.Row, list[sqlite3.Row]]:
+    _, artifact = _decode_stored_auto_grant(row, runtime)
+    authorization, usages = _reserved_auto_grant_group(
+        connection, submission_group_id=row["submission_group_id"], authorization_id=row["authorization_id"],
+        strategy_id=row["strategy_id"], profile_id=row["principal_id"], request_fingerprint=row["request_fingerprint"],
+        artifact=artifact, recovering_not_sent=terminal,
+    )
+    _verify_scope_credential_binding(authorization, artifact.credential_fingerprint)
+    if terminal and any(usage["status"] != "RELEASED" for usage in usages):
+        raise ValueError("DELEGATED_REJECTION_PROOF_MISMATCH")
+    return authorization, usages
+
+
+def _recorded_prewrite_denial(connection: sqlite3.Connection, usages: list[sqlite3.Row]) -> str | None:
+    codes = set()
+    for usage in usages:
+        events = connection.execute(
+            """
+            SELECT payload_json FROM authorization_events
+            WHERE usage_id = ? AND authorization_id = ? AND auto_trade_order_id = ? AND event_type = 'USAGE_RELEASED'
+            """,
+            (usage["usage_id"], usage["authorization_id"], usage["auto_trade_order_id"]),
+        ).fetchall()
+        if len(events) != 1:
+            return None
+        try:
+            payload = json.loads(events[0]["payload_json"])
+        except (TypeError, json.JSONDecodeError):
+            return None
+        if not isinstance(payload, dict) or payload.get("status") != "RELEASED":
+            return None
+        code = _prewrite_denial_code(payload.get("rejection_proof"))
+        if code is None or code != payload.get("error_code"):
+            return None
+        codes.add(code)
+    return next(iter(codes)) if len(codes) == 1 else None
+
+
+def _order_reconciliation_binding(
+    connection: sqlite3.Connection, *, usage_id: str, runtime: Any = None,
+) -> dict[str, str] | None:
+    from weex_order_intent_state import IntentStateError, _default_runtime_models
+
+    row = connection.execute(
+        """
+        SELECT g.* FROM authorization_usage AS u JOIN auto_execution_grants AS g
+          ON g.submission_group_id = u.submission_group_id
+         AND g.strategy_id = u.strategy_id AND g.authorization_id = u.authorization_id
+         AND g.request_fingerprint = u.request_fingerprint
+        WHERE u.usage_id = ? AND g.state IN ('CLAIMED', 'ACCEPTED', 'REVIEW_REQUIRED', 'DEFINITIVE_REJECTION')
+        """,
+        (usage_id,),
+    ).fetchone()
+    if row is None or not row["claim_id"] or type(row["claimed_at"]) is not int:
+        return None
+    if row["state"] == "DEFINITIVE_REJECTION" and row["outcome_digest"] != _definitive_rejection_digest():
+        return None
+    try:
+        _, artifact = _decode_stored_auto_grant(row, runtime if runtime is not None else _default_runtime_models())
+        _reserved_auto_grant_group(
+            connection, submission_group_id=row["submission_group_id"], authorization_id=row["authorization_id"],
+            strategy_id=row["strategy_id"], profile_id=row["principal_id"],
+            request_fingerprint=row["request_fingerprint"], artifact=artifact, reviewing_history=True,
+        )
+    except (IntentStateError, KeyError, TypeError, ValueError):
+        return None
+    return {"credential_fingerprint": artifact.credential_fingerprint, "route_fingerprint": artifact.route_fingerprint}
+
+
+def _unbound_restore_usage_count(connection: sqlite3.Connection) -> int:
+    """Check the candidate's local evidence without settling or querying any order."""
+    from weex_order_intent_state import IntentStateError, _default_runtime_models
+
+    pending = connection.execute(
+        "SELECT usage_id FROM authorization_usage WHERE status IN ('RESERVED', 'REVIEW_REQUIRED')"
+    ).fetchall()
+    if not pending:
+        return 0
+    try:
+        runtime = _default_runtime_models()
+    except IntentStateError:
+        return len(pending)
+    # An ISSUED grant in a snapshot may have been claimed after that backup.
+    proven_not_sent = {
+        usage["usage_id"]
+        for _, _, usages in _verified_not_sent_groups(connection, runtime=runtime, include_issued=False)
+        for usage in usages
+    }
+    return sum(
+        row["usage_id"] not in proven_not_sent
+        and _order_reconciliation_binding(connection, usage_id=row["usage_id"], runtime=runtime) is None
+        for row in pending
+    )
+
+
+def _verified_not_sent_groups(
+    connection: sqlite3.Connection, *, runtime: Any = None, include_issued: bool = True,
+) -> Iterator[tuple[sqlite3.Row, sqlite3.Row, list[sqlite3.Row]]]:
+    from weex_order_intent_state import (
+        NOT_SENT_TERMINAL_OUTCOME_DIGEST, IntentStateError, _default_runtime_models,
+    )
+
+    grants = connection.execute(
+        """
+        SELECT g.* FROM auto_execution_grants AS g
+        WHERE ((g.state = 'NOT_SENT_TERMINAL' AND g.outcome_digest = ?)
+            OR (? AND g.state = 'ISSUED' AND g.claim_id IS NULL AND g.claimed_at IS NULL AND g.outcome_digest IS NULL))
+          AND EXISTS (
+            SELECT 1 FROM authorization_usage AS u
+            WHERE u.submission_group_id = g.submission_group_id
+              AND u.status IN ('RESERVED', 'REVIEW_REQUIRED')
+          )
+        """,
+        (NOT_SENT_TERMINAL_OUTCOME_DIGEST, include_issued),
+    ).fetchall()
+    if not grants:
+        return
+    if runtime is None:
+        try:
+            runtime = _default_runtime_models()
+        except IntentStateError:
+            return
+
+    for row in grants:
+        try:
+            _, artifact = _decode_stored_auto_grant(row, runtime)
+            authorization, usages = _reserved_auto_grant_group(
+                connection, submission_group_id=row["submission_group_id"], authorization_id=row["authorization_id"],
+                strategy_id=row["strategy_id"], profile_id=row["principal_id"],
+                request_fingerprint=row["request_fingerprint"], artifact=artifact, recovering_not_sent=True,
+            )
+        except (IntentStateError, KeyError, TypeError, ValueError):
+            # No individual leg can use the receipt if its group is inconsistent.
+            continue
+        yield row, authorization, usages
+
+
+def _recover_not_sent_usage(connection: sqlite3.Connection, *, now_text: str) -> None:
+    from weex_order_intent_state import NOT_SENT_TERMINAL_OUTCOME_DIGEST
+
+    for row, authorization, usages in _verified_not_sent_groups(connection):
+        if row["state"] == "ISSUED":
+            # The same transaction excludes any concurrent claim before freeing quota.
+            updated = connection.execute(
+                """
+                UPDATE auto_execution_grants SET state = 'NOT_SENT_TERMINAL', outcome_digest = ?
+                WHERE grant_id = ? AND state = 'ISSUED' AND claim_id IS NULL
+                  AND claimed_at IS NULL AND outcome_digest IS NULL
+                """,
+                (NOT_SENT_TERMINAL_OUTCOME_DIGEST, row["grant_id"]),
+            )
+            if updated.rowcount != 1:
+                raise StateConflictError("unclaimed execution grant changed during recovery")
+
+        reserved = _stored_decimal(authorization["reserved_amount_u"], positive=False)
+        for usage in usages:
+            if usage["status"] == "RELEASED":
+                continue
+            amount = _stored_decimal(usage["estimated_amount_u"], positive=True)
+            reserved = _exact_decimal_sum(reserved, -amount)
+            connection.execute(
+                "UPDATE authorization_usage SET status = 'RELEASED', updated_at = ?, resolved_at = ? WHERE usage_id = ?",
+                (now_text, now_text, usage["usage_id"]),
+            )
+            _append_event(
+                connection, strategy_id=usage["strategy_id"], authorization_id=usage["authorization_id"],
+                usage_id=usage["usage_id"], auto_trade_order_id=usage["auto_trade_order_id"],
+                event_type="USAGE_RELEASED", occurred_at=now_text,
+                payload={
+                    "status": "RELEASED", "error_code": "not_sent", "estimated_amount_u": usage["estimated_amount_u"],
+                    "accepted_amount_u": authorization["accepted_amount_u"], "reserved_amount_u": _decimal_text(reserved),
+                },
+                severity="EXCEPTION",
+            )
+        connection.execute(
+            "UPDATE authorizations SET reserved_amount_u = ?, updated_at = ? WHERE authorization_id = ?",
+            (_decimal_text(reserved), now_text, row["authorization_id"]),
+        )
 
 
 def _legacy_replay_leg_matches(
@@ -5101,9 +5520,20 @@ def _hours_to_seconds(hours: str) -> int:
     return int(Decimal(hours) * Decimal(3600))
 
 
-def _scope_signature(scope: dict[str, Any]) -> str:
-    serialized = json.dumps(scope, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+def _scope_signature(scope: dict[str, Any], *, credential_fingerprint: str | None = None) -> str:
+    value = scope if credential_fingerprint is None else {
+        "scope": scope,
+        "credential_fingerprint": _required_text(credential_fingerprint, "credential_fingerprint"),
+    }
+    serialized = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(serialized.encode("ascii")).hexdigest()
+
+
+def _verify_scope_credential_binding(row: sqlite3.Row, credential_fingerprint: str | None) -> None:
+    if row["scope_signature"] != _scope_signature(
+        _scope_from_row(row), credential_fingerprint=credential_fingerprint,
+    ):
+        raise ValueError("AUTHORIZATION_CREDENTIAL_REAUTHORIZATION_REQUIRED")
 
 
 def _coerce_now(value: datetime | None) -> datetime:
