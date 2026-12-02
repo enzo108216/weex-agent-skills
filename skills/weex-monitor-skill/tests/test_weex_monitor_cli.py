@@ -20,8 +20,42 @@ if str(SCRIPTS) not in sys.path:
 
 import weex_monitor_cli as monitor  # noqa: E402
 
+MONITOR_ACCOUNT_BINDING = "sha256:" + "a" * 64
+MONITOR_ACCOUNT_RECEIPT = {"account_binding": MONITOR_ACCOUNT_BINDING, "profile_reference": "profile-id"}
+
 
 class MonitorTaskTests(unittest.TestCase):
+    def test_order_baseline_combined_ignores_zero_open_order_id(self) -> None:
+        task = {
+            "task_type": "order_baseline_pnl_monitor",
+            "profile": "main",
+            "trading_mode": "live",
+            "symbol": "ETHUSDT",
+            "position_side": "LONG",
+            "baseline": {"entry_price": "2251.92", "quantity": "0.001"},
+            "condition": {
+                "metric": "baseline_unrealized_pnl", "operator": ">=", "threshold": "0",
+            },
+            "action": {"type": "market_close", "target": "LONG"},
+            "callback": {"type": "current_thread"},
+        }
+        for parent in (
+            {"separated_open_order_id": "0"},
+            {"raw": {"separatedOpenOrderId": 0}},
+        ):
+            with self.subTest(parent=parent):
+                position = {
+                    "symbol": "ETHUSDT", "side": "LONG", "position_id": "41",
+                    "position_mode": "COMBINED", "quantity": "0.002",
+                    **parent,
+                }
+                result = monitor.evaluate_order_baseline_pnl_task(
+                    task, [position], account_payload={"market_snapshot": {"current_price": "2252"}}
+                )
+                self.assertTrue(result["triggered"], result)
+                self.assertEqual(result["close_order"]["quantity"], "0.001")
+                self.assertNotIn("position_id", result["close_order"])
+
     def test_order_baseline_binds_unique_separated_position_by_open_order_id(self) -> None:
         task = {
             "task_type": "order_baseline_pnl_monitor",
@@ -61,14 +95,19 @@ class MonitorTaskTests(unittest.TestCase):
             },
         ]
 
+        target, error = monitor._resolve_order_baseline_position(monitor.normalize_task(task), positions)
+        self.assertIsNone(error)
+        self.assertEqual(target["position_id"], "position-2")
+
         result = monitor.evaluate_order_baseline_pnl_task(
             task,
             positions,
             account_payload={"market_snapshot": {"current_price": "2252"}},
         )
 
-        self.assertTrue(result["triggered"])
-        self.assertEqual(result["close_order"]["position_id"], "position-2")
+        self.assertFalse(result["triggered"])
+        self.assertEqual(result["reason"], "separated_position_fixed_quantity_unsupported")
+        self.assertNotIn("close_order", result)
 
     def test_position_pnl_multiple_separated_positions_fail_closed(self) -> None:
         task = monitor.normalize_task(
@@ -113,6 +152,61 @@ class MonitorTaskTests(unittest.TestCase):
 
         self.assertFalse(result["triggered"])
         self.assertEqual(result["reason"], "separated_position_ambiguous")
+
+    def test_order_baseline_keeps_source_order_id_on_combined_position(self) -> None:
+        task = monitor.normalize_task({
+            "task_type": "order_baseline_pnl_monitor", "profile": "main",
+            "trading_mode": "demo", "symbol": "BTCUSDT", "position_side": "LONG",
+            "baseline": {"order_id": "open-1", "entry_price": "90000", "quantity": "0.002"},
+            "condition": {"metric": "baseline_unrealized_pnl", "operator": ">=", "threshold": "3.6"},
+            "action": {"type": "market_close", "target": "LONG"},
+            "callback": {"type": "current_thread"},
+        })
+        position = {
+            "symbol": "BTCUSDT", "side": "LONG", "position_mode": "COMBINED",
+            "separated_open_order_id": "0", "quantity": "0.003", "mark_price": "91800",
+        }
+        result = monitor.evaluate_monitor_task(task, [position])
+        self.assertTrue(result["triggered"], result)
+        self.assertEqual(result["close_order"]["quantity"], "0.002")
+        self.assertNotIn("position_id", result["close_order"])
+
+    def test_fixed_quantity_monitor_does_not_plan_more_than_position_or_available(self) -> None:
+        task = {
+            "task_type": "order_baseline_pnl_monitor", "profile": "main",
+            "trading_mode": "demo", "symbol": "BTCUSDT", "position_side": "LONG",
+            "baseline": {"entry_price": "90000", "quantity": "0.002"},
+            "condition": {"metric": "baseline_unrealized_pnl", "operator": ">=", "threshold": "3.6"},
+            "action": {"type": "market_close", "target": "LONG"},
+            "callback": {"type": "current_thread"},
+        }
+        position = {"symbol": "BTCUSDT", "side": "LONG", "quantity": "0.003", "mark_price": "91800"}
+        for short in (
+            {"quantity": "0.001"}, {"available_quantity": "0.001"},
+            {"availableQuantity": "0"}, {"available_quantity": "NaN"},
+        ):
+            with self.subTest(short=short):
+                result = monitor.evaluate_monitor_task(task, [position | short])
+                self.assertFalse(result["triggered"], result)
+                self.assertEqual(result["reason"], "insufficient_close_quantity")
+                self.assertNotIn("close_order", result)
+        self.assertTrue(monitor.evaluate_monitor_task(task, [position | {"available_quantity": "0.002"}])["triggered"])
+
+    def test_position_pnl_missing_on_matching_position_is_non_executable(self) -> None:
+        task = {
+            "task_type": "position_pnl_monitor", "profile": "main", "trading_mode": "demo",
+            "symbol": "BTCUSDT", "position_side": "LONG",
+            "condition": {"metric": "unrealized_pnl", "operator": ">=", "threshold": "1"},
+            "action": {"type": "market_close", "target": "LONG"},
+            "callback": {"type": "current_thread"},
+        }
+        position = {"symbol": "BTCUSDT", "side": "LONG", "quantity": "0.003"}
+        try:
+            result = monitor.evaluate_monitor_task(task, [position])
+        except monitor.MonitorInputError as exc:
+            self.fail(f"Missing PnL must leave the task non-executable: {exc}")
+        self.assertFalse(result["triggered"], result)
+        self.assertEqual(result["reason"], "pnl_not_found")
 
     def _prepare_and_confirm(
         self,
@@ -767,7 +861,7 @@ class MonitorTaskTests(unittest.TestCase):
                 return {
                     "task_id": task["task_id"],
                     "task_hash": monitor._confirmation_fingerprint(task),
-                    "used_at_ms": None,
+                    "used_at_ms": 1500,
                 }
 
         fake_conn = FakeConnection()
@@ -812,6 +906,19 @@ class MonitorTaskTests(unittest.TestCase):
             [event["event_type"] for event in events],
             ["task_confirmation_rendered", "task_confirmed", "task_cancelled"],
         )
+
+    def test_legacy_cancel_noop_keeps_original_json_store_visible(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                completed = {**self._account_bound_direction_monitor(), "status": "completed"}
+                other = {**completed, "task_id": "mon_legacy_other", "status": "active"}
+                monitor.tasks_path().write_text(json.dumps([completed, other]), encoding="utf-8")
+                with self.assertRaisesRegex(monitor.MonitorInputError, "task_id not found"):
+                    monitor.cancel_task("mon_missing", now_ms=1000)
+                self.assertFalse(monitor.db_path().exists())
+                self.assertEqual(monitor.cancel_task(completed["task_id"], now_ms=1001), completed)
+                self.assertFalse(monitor.db_path().exists())
+                self.assertEqual(monitor.load_tasks(), [completed, other])
 
     def test_confirmation_text_mentions_task_details_without_internal_flags(self) -> None:
         task_json = {
@@ -1042,6 +1149,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -1197,6 +1305,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -1274,6 +1383,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -1327,6 +1437,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -1393,6 +1504,10 @@ class MonitorTaskTests(unittest.TestCase):
                 "--session",
             ],
         )
+        self.assertEqual(
+            agent_reporting["runtimes"]["openclaw"]["create_job_args"][7:12],
+            ["--session", "current", "--session-key", "<current-session-key>", "--message"],
+        )
         self.assertIn(
             "events --task-id mon_live_report_default",
             agent_reporting["runtimes"]["openclaw"]["message"],
@@ -1423,6 +1538,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -1474,6 +1590,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -1524,6 +1641,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -1577,6 +1695,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [],
             "degraded_reasons": [],
             "partial": False,
@@ -1976,6 +2095,519 @@ class MonitorTaskTests(unittest.TestCase):
         runner.assert_not_called()
         self.assertIn("live_order_failed", [event["event_type"] for event in events])
 
+    def test_run_live_once_requires_review_for_fixed_quantity_separated_closes(self) -> None:
+        for task_type in ("position_pnl_monitor", "order_baseline_pnl_monitor"):
+            with self.subTest(task_type=task_type), tempfile.TemporaryDirectory() as tempdir:
+                baseline = task_type == "order_baseline_pnl_monitor"
+                task = {
+                    "task_id": "mon_separated_fixed", "task_type": task_type,
+                    "profile": "main", "trading_mode": "live", "symbol": "ETHUSDT", "position_side": "LONG",
+                    "condition": {"metric": "baseline_unrealized_pnl" if baseline else "unrealized_pnl",
+                                  "operator": ">", "threshold": "0"},
+                    "action": {"type": "market_close", "target": "LONG", "quantity": "0.001"},
+                    "callback": {"type": "current_thread"},
+                }
+                if baseline:
+                    task["baseline"] = {"order_id": "1002", "entry_price": "2000", "quantity": "0.001"}
+                account = {
+                    **MONITOR_ACCOUNT_RECEIPT,
+                    "positions": [{"symbol": "ETHUSDT", "side": "LONG", "position_id": "1001",
+                                   "separated_open_order_id": "1002", "position_mode": "SEPARATED",
+                                   "quantity": "0.001", "unrealized_pnl": "1"}],
+                    "market_snapshot": {"current_price": "2010"}, "partial": False, "degraded_reasons": [],
+                }
+                with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                    self._confirm_bound_account(task)
+                    with (
+                        mock.patch.object(monitor, "_collect_live_account_payload", return_value=account),
+                        mock.patch.object(monitor, "_run_json_command", side_effect=[
+                            {"intent_id": "test-intent", "risk_signature": "test-signature"},
+                            {"ok": True, "orderId": "1010", "status": "FILLED"},
+                        ]) as runner,
+                    ):
+                        result = monitor.run_live_once(confirm_live=True, now_ms=2000)[0]
+                    self.assertEqual(result["status"], "review_required")
+                    self.assertEqual(result["result"]["reason"], "separated_position_fixed_quantity_unsupported")
+                    self.assertIn("Review the fixed close quantity manually", result["thread_report"])
+                    self.assertEqual(monitor.load_tasks()[0]["status"], "review_required")
+                    runner.assert_not_called()
+
+    def _account_bound_direction_monitor(self, *, task_type="position_pnl_monitor"):
+        order_baseline = task_type == "order_baseline_pnl_monitor"
+        return {
+            "task_id": "mon_bound", "task_type": task_type, "profile": "main",
+            "trading_mode": "live", "symbol": "ETHUSDT", "position_side": "LONG",
+            "condition": {
+                "metric": "baseline_unrealized_pnl" if order_baseline else "unrealized_pnl",
+                "operator": ">", "threshold": "0",
+            },
+            "action": {"type": "market_close", "target": "LONG"},
+            "callback": {"type": "current_thread"},
+            **({"baseline": {"entry_price": "2000", "quantity": "0.001"}} if order_baseline else {}),
+        }
+
+    def _confirm_bound_account(self, task):
+        snapshot = {**MONITOR_ACCOUNT_RECEIPT, "symbol": task["symbol"],
+                    "position_side": task["position_side"], "quantity": "0.001"}
+        with mock.patch.object(monitor, "_collect_live_position_confirmation", return_value=snapshot):
+            prepared = monitor.prepare_live_confirmation(task, duration_seconds=60, now_ms=1000)
+        return monitor.confirm_task(
+            prepared["task"], confirm_monitor=True, confirmation_token=prepared["confirmation_token"], now_ms=1001,
+        )
+
+    def test_live_monitor_refuses_rebound_account_or_old_unbound_task(self) -> None:
+        task = self._account_bound_direction_monitor()
+        for bound in (False, True):
+            with self.subTest(bound=bound), tempfile.TemporaryDirectory() as tempdir:
+                with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                    if bound:
+                        self._confirm_bound_account(task)
+                    else:
+                        self._prepare_and_confirm(task)
+                    account = {
+                        "account_binding": "sha256:" + "b" * 64, "profile_reference": "other-profile-id",
+                        "positions": [{"symbol": "ETHUSDT", "side": "LONG", "quantity": "0.001",
+                                       "unrealized_pnl": "1"}],
+                        "partial": False, "degraded_reasons": [],
+                    }
+                    with mock.patch.object(monitor, "_run_json_command", side_effect=[
+                        account, account, {"intent_id": "test-intent", "risk_signature": "test-signature"},
+                        {"ok": True, "orderId": "1010"},
+                    ]) as runner:
+                        result = monitor.run_live_once(confirm_live=True, now_ms=2000)[0]
+                    self.assertEqual(result["status"], "review_required")
+                    self.assertEqual(runner.call_count, int(bound))
+                    if bound:
+                        command = runner.call_args.args[0]
+                        self.assertEqual(command[command.index("--profile") + 1], "profile-id")
+                        self.assertEqual(command[command.index("--account-binding") + 1], MONITOR_ACCOUNT_BINDING)
+
+    def test_separated_baseline_without_order_id_requires_manual_review(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                self._confirm_bound_account(self._account_bound_direction_monitor(task_type="order_baseline_pnl_monitor"))
+                account = {
+                    "account_binding": MONITOR_ACCOUNT_BINDING, "profile_reference": "profile-id",
+                    "positions": [{"symbol": "ETHUSDT", "side": "LONG", "quantity": "0.001",
+                                   "unrealized_pnl": "1", "position_mode": "SEPARATED", "position_id": "1001"}],
+                    "market_snapshot": {"current_price": "2010"}, "partial": False, "degraded_reasons": [],
+                }
+                with mock.patch.object(monitor, "_run_json_command", return_value=account) as runner:
+                    result = monitor.run_live_once(confirm_live=True, now_ms=2000)[0]
+                self.assertEqual(result["status"], "review_required")
+                self.assertEqual(result["result"]["reason"], "separated_position_fixed_quantity_unsupported")
+                self.assertEqual(runner.call_count, 1)
+
+    def test_monitor_confirm_requires_draft_and_invalidates_sibling_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                task = self._account_bound_direction_monitor()
+                first = monitor.prepare_confirmation(task, now_ms=1000)
+                sibling = monitor.prepare_confirmation(task, now_ms=1001)
+                monitor.confirm_task(
+                    first["task"], confirm_monitor=True, confirmation_token=first["confirmation_token"], now_ms=1002,
+                )
+                monitor.cancel_task(task["task_id"], now_ms=1003)
+                with self.assertRaises(monitor.MonitorInputError):
+                    monitor.confirm_task(
+                        sibling["task"], confirm_monitor=True,
+                        confirmation_token=sibling["confirmation_token"], now_ms=1004,
+                    )
+                self.assertEqual(monitor.load_tasks()[0]["status"], "cancelled")
+                with monitor._connect() as conn:
+                    self.assertIsNone(conn.execute(
+                        "SELECT 1 FROM monitor_confirmations WHERE confirmation_token = ?",
+                        (sibling["confirmation_token"],),
+                    ).fetchone())
+
+    def test_monitor_cancel_stops_pending_confirm_and_keeps_late_outcome(self) -> None:
+        for cancel_during in ("preview-order", "confirm-order"):
+            with self.subTest(cancel_during=cancel_during), tempfile.TemporaryDirectory() as tempdir:
+                with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                    task = self._account_bound_direction_monitor()
+                    self._confirm_bound_account(task)
+                    account = {
+                        "account_binding": MONITOR_ACCOUNT_BINDING, "profile_reference": "profile-id",
+                        "positions": [{"symbol": "ETHUSDT", "side": "LONG", "quantity": "0.001",
+                                       "unrealized_pnl": "1"}],
+                        "partial": False, "degraded_reasons": [],
+                    }
+                    commands = []
+
+                    def run(command):
+                        route = command[2]
+                        commands.append(route)
+                        if route == cancel_during:
+                            cancelled = monitor.cancel_task(task["task_id"], now_ms=2001)
+                            self.assertEqual(cancelled["status"], "cancelled")
+                            self.assertEqual(bool(cancelled.get("dispatch_started_at_ms")), route == "confirm-order")
+                        if route == "collect-account-risk":
+                            return account
+                        if route == "preview-order":
+                            return {"intent_id": "test-intent", "risk_signature": "test-signature"}
+                        if route == "discard-preview":
+                            return {"ok": True, "status": "DISCARDED"}
+                        if route == "confirm-order":
+                            return {"ok": True, "orderId": "1010"}
+                        self.fail(f"unexpected delegate command: {route}")
+
+                    with mock.patch.object(monitor, "_run_json_command", side_effect=run):
+                        monitor.run_live_once(confirm_live=True, now_ms=2000)
+                    self.assertEqual(monitor.load_tasks()[0]["status"], "cancelled")
+                    events = [row["event_type"] for row in monitor.load_events(task["task_id"])]
+                    if cancel_during == "preview-order":
+                        self.assertNotIn("confirm-order", commands)
+                        self.assertIn("discard-preview", commands)
+                        self.assertNotIn("live_order_submitted", events)
+                    else:
+                        self.assertIn("confirm-order", commands)
+                        self.assertIn("live_order_submitted", events)
+
+    def test_live_confirmation_and_execution_preserve_explicit_whole_separated_position(self) -> None:
+        task = {
+            "task_id": "mon_separated_full", "task_type": "position_pnl_monitor",
+            "profile": "main", "trading_mode": "live", "symbol": "ETHUSDT", "position_side": "LONG",
+            "condition": {"metric": "unrealized_pnl", "operator": ">", "threshold": "0"},
+            "action": {"type": "market_close", "target": "LONG"},
+            "callback": {"type": "current_thread"},
+        }
+        account = {
+            **MONITOR_ACCOUNT_RECEIPT,
+            "positions": [{"symbol": "ETHUSDT", "side": "LONG", "position_id": "1001",
+                           "position_mode": "SEPARATED", "quantity": "0.001", "unrealized_pnl": "1"}],
+            "partial": False, "degraded_reasons": [],
+        }
+        with (
+            tempfile.TemporaryDirectory() as tempdir,
+            mock.patch.object(monitor, "_collect_live_account_payload", return_value=account),
+        ):
+            with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                fixed = {**task, "action": {**task["action"], "quantity": "0.001"}}
+                with self.assertRaisesRegex(monitor.MonitorInputError, "Review the fixed close quantity manually"):
+                    monitor.prepare_live_confirmation(fixed, duration_seconds=60, now_ms=1000, language="en")
+                self.assertEqual(monitor.load_tasks(), [])
+
+                prepared = monitor.prepare_live_confirmation(task, duration_seconds=60, now_ms=1000, language="en")
+                self.assertIn("Close the entire matched separated position by ID (1001)", prepared["confirmation_text"])
+                monitor.confirm_task(
+                    prepared["task"], confirm_monitor=True, confirmation_token=prepared["confirmation_token"], now_ms=1001,
+                )
+                with mock.patch.object(monitor, "_run_json_command", side_effect=[
+                    {"intent_id": "intent-full", "risk_signature": "sig-full"},
+                    {
+                        "ok": True, "status": "accepted", "scope": "position", "affected_count": 1,
+                        "request_identity": {"scope": "position", "position_id": "1001"},
+                        "items": [{
+                            "status": "accepted", "request_identity": {"scope": "position", "position_id": "1001"},
+                            "upstream_order_id": "1010",
+                        }],
+                    },
+                ]) as runner:
+                    result = monitor.run_live_once(confirm_live=True, now_ms=2000)[0]
+
+        self.assertEqual(result["status"], "completed")
+        preview = runner.call_args_list[0].args[0]
+        close_order = json.loads(preview[preview.index("--order-json") + 1])
+        self.assertEqual(close_order["position_id"], "1001")
+        self.assertNotIn("new_client_order_id", close_order)
+        self.assertEqual(result["exchange_response"]["order_id"], "1010")
+        self.assertNotIn("request_identity", result["exchange_response"])
+
+    def test_exact_close_summary_omits_an_unbound_upstream_order_id(self) -> None:
+        item = {
+            "status": "accepted", "request_identity": {"scope": "position", "position_id": "1001"},
+            "upstream_order_id": "1010",
+        }
+        receipt = {
+            "ok": True, "status": "accepted", "scope": "position", "affected_count": 1,
+            "request_identity": {"scope": "position", "position_id": "1001"},
+        }
+        for response in (
+            {**receipt, "items": [{**item, "request_identity": {"scope": "position", "position_id": "1009"}}]},
+            {**receipt, "items": [item, item]},
+            {"ok": True, "status": "accepted", "id": "1001"},
+            {**receipt, "scope": "symbol", "items": [item], "id": "1001"},
+        ):
+            with self.subTest(response=response):
+                summary = monitor._exchange_response_summary(response, position_id="1001")
+                self.assertNotIn("order_id", summary)
+        ordinary = monitor._exchange_response_summary({"ok": True, "status": "FILLED", "orderId": "1010"})
+        self.assertEqual(ordinary["order_id"], "1010")
+
+    def test_live_confirmation_refuses_ambiguous_or_unidentified_separated_position(self) -> None:
+        task = {
+            "task_id": "mon_unbound_separated", "task_type": "position_pnl_monitor",
+            "profile": "main", "trading_mode": "live", "symbol": "ETHUSDT", "position_side": "LONG",
+            "condition": {"metric": "unrealized_pnl", "operator": ">", "threshold": "0"},
+            "action": {"type": "market_close", "target": "LONG"},
+            "callback": {"type": "current_thread"},
+        }
+        position = {"symbol": "ETHUSDT", "side": "LONG", "position_mode": "SEPARATED",
+                    "quantity": "0.001", "unrealized_pnl": "1"}
+        for rows, reason in (
+            ([dict(position, position_id="1001"), dict(position, position_id="1002")], "separated_position_ambiguous"),
+            ([position], "separated_position_id_missing"),
+        ):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tempdir:
+                account = {"positions": rows, "partial": False, "degraded_reasons": []}
+                with (
+                    mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False),
+                    mock.patch.object(monitor, "_collect_live_account_payload", return_value=account),
+                ):
+                    with self.assertRaisesRegex(monitor.MonitorInputError, reason):
+                        monitor.prepare_live_confirmation(task, duration_seconds=60, now_ms=1000)
+                    self.assertEqual(monitor.load_tasks(), [])
+
+    def test_live_monitor_does_not_swap_signed_close_scope_for_the_same_position_id(self) -> None:
+        task = {
+            "task_id": "mon_scope_change", "task_type": "position_pnl_monitor",
+            "profile": "main", "trading_mode": "live", "symbol": "ETHUSDT", "position_side": "LONG",
+            "condition": {"metric": "unrealized_pnl", "operator": ">", "threshold": "0"},
+            "action": {"type": "market_close", "target": "LONG"},
+            "callback": {"type": "current_thread"},
+        }
+
+        def account(mode):
+            return {
+                **MONITOR_ACCOUNT_RECEIPT,
+                "positions": [{"symbol": "ETHUSDT", "side": "LONG", "position_id": "1001", "position_mode": mode,
+                               "quantity": "0.001", "unrealized_pnl": "1"}],
+                "partial": False, "degraded_reasons": [],
+            }
+
+        for confirmed_mode, changed_mode in (("SEPARATED", "COMBINED"), ("COMBINED", "SEPARATED")):
+            for change_at_recheck in (False, True):
+                with self.subTest(confirmed_mode=confirmed_mode, change_at_recheck=change_at_recheck), tempfile.TemporaryDirectory() as tempdir:
+                    confirmed_account = account(confirmed_mode)
+                    changed_account = account(changed_mode)
+                    with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                        with mock.patch.object(monitor, "_collect_live_account_payload", return_value=confirmed_account):
+                            prepared = monitor.prepare_live_confirmation(task, duration_seconds=60, now_ms=1000)
+                        monitor.confirm_task(
+                            prepared["task"], confirm_monitor=True, confirmation_token=prepared["confirmation_token"], now_ms=1001,
+                        )
+                        first_account = confirmed_account if change_at_recheck else changed_account
+                        with (
+                            mock.patch.object(monitor, "_collect_live_account_payload", side_effect=[first_account, changed_account]),
+                            mock.patch.object(monitor, "_run_json_command", side_effect=[
+                                {"intent_id": "wrong-scope", "risk_signature": "sig"},
+                                {"ok": True, "orderId": "1010", "status": "FILLED"},
+                            ]) as runner,
+                        ):
+                            result = monitor.run_live_once(confirm_live=True, now_ms=2000)[0]
+                        self.assertFalse(result["result"]["triggered"])
+                        self.assertEqual(result["result"]["reason"], "confirmed_position_scope_changed")
+                        runner.assert_not_called()
+
+    def test_old_or_plain_confirmation_cannot_close_newly_single_separated_position(self) -> None:
+        task = {
+            "task_id": "mon_unbound_old", "task_type": "position_pnl_monitor",
+            "profile": "main", "trading_mode": "live", "symbol": "ETHUSDT", "position_side": "LONG",
+            "condition": {"metric": "unrealized_pnl", "operator": ">", "threshold": "0"},
+            "action": {"type": "market_close", "target": "LONG"},
+            "callback": {"type": "current_thread"},
+        }
+        legacy_snapshot = {"symbol": "ETHUSDT", "position_side": "LONG", "quantity": "0.002",
+                           "position_id": None, "unrealized_pnl": "2"}
+        for signed_snapshot in (None, legacy_snapshot, dict(legacy_snapshot, position_mode="SEPARATED")):
+            with self.subTest(signed_snapshot=signed_snapshot), tempfile.TemporaryDirectory() as tempdir:
+                with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                    prepared = monitor.prepare_confirmation(task, now_ms=1000)
+                    if signed_snapshot is not None:
+                        # Restore the confirmation shape written before account binding existed.
+                        prepared["task"]["live_position_confirmation"] = signed_snapshot
+                        with monitor._connect() as conn:
+                            conn.execute(
+                                "UPDATE monitor_confirmations SET task_json = ? WHERE confirmation_token = ?",
+                                (json.dumps(prepared["task"]), prepared["confirmation_token"]),
+                            )
+                    forged = {**prepared["task"], "live_position_confirmation": {**legacy_snapshot, "position_id": "1003"}}
+                    with self.assertRaisesRegex(monitor.MonitorInputError, "confirmed position ID"):
+                        monitor.confirm_task(
+                            forged, confirm_monitor=True, confirmation_token=prepared["confirmation_token"], now_ms=1001,
+                        )
+                    monitor.confirm_task(
+                        prepared["task"], confirm_monitor=True, confirmation_token=prepared["confirmation_token"], now_ms=1001,
+                    )
+                    with mock.patch.object(monitor, "_run_json_command") as runner:
+                        result = monitor.run_live_once(confirm_live=True, now_ms=2000)[0]
+                    self.assertEqual(result["status"], "review_required")
+                    self.assertEqual(result["result"]["reason"], "monitor_account_confirmation_required")
+                    runner.assert_not_called()
+
+    def test_fixed_separated_review_does_not_resurrect_task_cancelled_during_evaluation(self) -> None:
+        task = {
+            "task_id": "mon_cancel_before_review", "task_type": "position_pnl_monitor",
+            "profile": "main", "trading_mode": "live", "symbol": "ETHUSDT", "position_side": "LONG",
+            "condition": {"metric": "unrealized_pnl", "operator": ">", "threshold": "0"},
+            "action": {"type": "market_close", "target": "LONG", "quantity": "0.001"},
+            "callback": {"type": "current_thread"},
+        }
+
+        def collect_then_cancel(_task):
+            monitor.cancel_task(task["task_id"], now_ms=2001)
+            return {
+                **MONITOR_ACCOUNT_RECEIPT,
+                "positions": [{"symbol": "ETHUSDT", "side": "LONG", "position_id": "1001",
+                               "position_mode": "SEPARATED", "quantity": "0.001", "unrealized_pnl": "1"}],
+                "partial": False, "degraded_reasons": [],
+            }
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                self._confirm_bound_account(task)
+                with (
+                    mock.patch.object(monitor, "_collect_live_account_payload", side_effect=collect_then_cancel),
+                    mock.patch.object(monitor, "_run_json_command") as runner,
+                ):
+                    monitor.run_live_once(confirm_live=True, now_ms=2000)
+                self.assertEqual(monitor.load_tasks()[0]["status"], "cancelled")
+                self.assertNotIn("live_order_failed", [item["event_type"] for item in monitor.load_events(task["task_id"])])
+                runner.assert_not_called()
+
+    def test_expired_live_confirmation_stops_before_reading_the_account(self) -> None:
+        task = {**self._account_bound_direction_monitor(), "task_id": "mon_expired_before_read"}
+        with tempfile.TemporaryDirectory() as tempdir:
+            with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                self._confirm_bound_account(task)
+                with mock.patch.object(
+                    monitor, "_run_json_command", return_value={**MONITOR_ACCOUNT_RECEIPT, "positions": []},
+                ) as runner:
+                    result, = monitor.run_live_once(confirm_live=True, task_id=task["task_id"], now_ms=61001)
+                self.assertEqual(monitor.load_tasks()[0]["status"], "cancelled")
+
+        runner.assert_not_called()
+        self.assertEqual(result["result"]["reason"], "monitor_duration_expired")
+
+    def test_preview_is_discarded_if_monitor_expires_before_dispatch(self) -> None:
+        task = {**self._account_bound_direction_monitor(), "task_id": "mon_expires_in_preview"}
+        account = {
+            **MONITOR_ACCOUNT_RECEIPT,
+            "positions": [{"symbol": "ETHUSDT", "side": "LONG", "quantity": "0.001", "unrealized_pnl": "1"}],
+        }
+        tick = [0.0]
+        commands = []
+
+        def delegate(command):
+            commands.append(command)
+            if "collect-account-risk" in command:
+                return account
+            if "preview-order" in command:
+                tick[0] = 60
+                return {"intent_id": "intent-close", "risk_signature": "sig-close"}
+            return {"ok": True, "orderId": "9001"}
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                self._confirm_bound_account(task)
+                with (
+                    mock.patch.object(monitor, "_run_json_command", side_effect=delegate),
+                    mock.patch.object(monitor.time, "monotonic", side_effect=lambda: tick[0]),
+                ):
+                    result, = monitor.run_live_once(confirm_live=True, task_id=task["task_id"], now_ms=2000)
+                self.assertEqual(monitor.load_tasks()[0]["status"], "cancelled")
+
+        self.assertIn("discard-preview", commands[-1])
+        self.assertFalse(any("confirm-order" in command for command in commands))
+        self.assertEqual(result["result"]["reason"], "monitor_duration_expired")
+
+    def test_monitor_does_not_start_revalidation_after_first_read_crosses_expiry(self) -> None:
+        task = {**self._account_bound_direction_monitor(), "task_id": "mon_expired_first_read"}
+        tick = [0.0]
+
+        def account_read(_command):
+            tick[0] = 60
+            return {
+                **MONITOR_ACCOUNT_RECEIPT,
+                "positions": [{"symbol": "ETHUSDT", "side": "LONG", "quantity": "0.001", "unrealized_pnl": "1"}],
+            }
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                self._confirm_bound_account(task)
+                with (
+                    mock.patch.object(monitor, "_run_json_command", side_effect=account_read) as runner,
+                    mock.patch.object(monitor.time, "monotonic", side_effect=lambda: tick[0]),
+                ):
+                    result, = monitor.run_live_once(confirm_live=True, task_id=task["task_id"], now_ms=2000)
+
+        self.assertEqual(runner.call_count, 1)
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(result["result"]["reason"], "monitor_duration_expired")
+
+    def test_mixed_modes_are_rejected_before_reading_any_selected_account(self) -> None:
+        real = {**self._account_bound_direction_monitor(), "task_id": "mon_a_real"}
+        demo = {**self._account_bound_direction_monitor(), "task_id": "mon_b_demo", "trading_mode": "demo"}
+        with tempfile.TemporaryDirectory() as tempdir:
+            with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                self._confirm_bound_account(real)
+                self._confirm_bound_account(demo)
+                with mock.patch.object(
+                    monitor, "_run_json_command", return_value={**MONITOR_ACCOUNT_RECEIPT, "positions": []},
+                ) as runner:
+                    with self.assertRaisesRegex(monitor.MonitorInputError, "--confirm-demo"):
+                        monitor.run_live_once(confirm_live=True, now_ms=2000)
+
+        runner.assert_not_called()
+
+    def test_combined_live_loop_does_not_sleep_past_the_confirmed_duration(self) -> None:
+        task = {**self._account_bound_direction_monitor(), "task_id": "mon_bounded_sleep"}
+        snapshot = {**MONITOR_ACCOUNT_RECEIPT, "symbol": "ETHUSDT", "position_side": "LONG", "quantity": "0.001"}
+        tick = [0.0]
+
+        def sleep(seconds):
+            tick[0] += seconds
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                with mock.patch.object(monitor, "_collect_live_position_confirmation", return_value=snapshot):
+                    prepared = monitor.prepare_live_confirmation(task, duration_seconds=6, now_ms=1000)
+                with (
+                    mock.patch.object(monitor, "_run_json_command", return_value={**MONITOR_ACCOUNT_RECEIPT, "positions": []}) as delegate,
+                    mock.patch.object(monitor.time, "monotonic", side_effect=lambda: tick[0]),
+                    mock.patch.object(monitor.time, "sleep", side_effect=sleep),
+                ):
+                    result = monitor.confirm_and_run_live_loop(
+                        prepared["task"], confirm_monitor=True, confirmation_token=prepared["confirmation_token"],
+                        confirm_live=True, duration_seconds=6, sleep_seconds=20, now_ms=2000,
+                    )
+        self.assertEqual(tick[0], 6)
+        self.assertEqual(delegate.call_count, 1)
+        self.assertEqual(result["confirmed_task"]["status"], "cancelled")
+
+    def test_live_revalidation_that_no_longer_matches_keeps_trading_mode_in_report(self) -> None:
+        task = {
+            "task_id": "mon_recheck",
+            "task_type": "position_pnl_monitor",
+            "profile": "demo",
+            "trading_mode": "live",
+            "symbol": "BTCUSDT",
+            "position_side": "LONG",
+            "condition": {"metric": "unrealized_pnl", "operator": ">", "threshold": "50"},
+            "action": {"type": "market_close", "target": "LONG"},
+            "callback": {"type": "current_thread"},
+        }
+        position = {"symbol": "BTCUSDT", "side": "LONG", "quantity": "0.01"}
+        with tempfile.TemporaryDirectory() as tempdir:
+            with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
+                self._confirm_bound_account(task)
+                with mock.patch.object(
+                    monitor,
+                    "_run_json_command",
+                    side_effect=[
+                        {**MONITOR_ACCOUNT_RECEIPT, "positions": [{**position, "unrealized_pnl": "51"}]},
+                        {**MONITOR_ACCOUNT_RECEIPT, "positions": [{**position, "unrealized_pnl": "49"}]},
+                    ],
+                ) as runner:
+                    result, = monitor.run_live_once(confirm_live=True, task_id=task["task_id"], now_ms=2000)
+                events = monitor.load_events(task["task_id"])
+
+        self.assertEqual(result["status"], "active")
+        self.assertFalse(result["result"]["triggered"])
+        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(events[-1]["event_type"], "live_revalidation_failed")
+        self.assertTrue(result["thread_report"].startswith("当前交易环境： 真实盘\n"))
+
     def test_run_live_once_executes_triggered_pnl_close_through_trader_guard(self) -> None:
         task_json = {
             "task_id": "mon_pnl_live",
@@ -1996,6 +2628,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -2010,7 +2643,7 @@ class MonitorTaskTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tempdir:
             with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
-                confirmed = self._prepare_and_confirm(task_json, now_ms=1000)
+                confirmed = self._confirm_bound_account(task_json)
                 with mock.patch.object(
                     monitor,
                     "_run_json_command",
@@ -2062,7 +2695,13 @@ class MonitorTaskTests(unittest.TestCase):
         preview_command = runner.call_args_list[2].args[0]
         confirm_command = runner.call_args_list[3].args[0]
         self.assertIn("preview-order", preview_command)
+        self.assertIn("--monitor-deadline-ms", preview_command)
+        self.assertEqual(
+            preview_command[preview_command.index("--monitor-deadline-ms") + 1],
+            str(confirmed["confirmed_at_ms"] + 60_000),
+        )
         self.assertIn("confirm-order", confirm_command)
+        self.assertNotIn("--monitor-deadline-ms", confirm_command)
         self.assertIn("--confirm-live", confirm_command)
         preview_order_json = preview_command[preview_command.index("--order-json") + 1]
         preview_order = json.loads(preview_order_json)
@@ -2091,6 +2730,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -2105,7 +2745,7 @@ class MonitorTaskTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tempdir:
             with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
-                self._prepare_and_confirm(task_json, now_ms=1000)
+                self._confirm_bound_account(task_json)
                 with mock.patch.object(
                     monitor,
                     "_run_json_command",
@@ -2115,9 +2755,9 @@ class MonitorTaskTests(unittest.TestCase):
                         {"intent_id": "intent-order-close", "risk_signature": "sig-order-close"},
                         {
                             "ok": True,
-                            "orderId": "9101",
-                            "clientOrderId": "monitor_mon_order_baseline_live",
-                            "status": "FILLED",
+                            "upstream_order_id": "9101",
+                            "request_identity": {"client_order_id": "monitor_mon_order_baseline_live"},
+                            "status": "accepted",
                         },
                     ],
                 ) as runner:
@@ -2135,6 +2775,49 @@ class MonitorTaskTests(unittest.TestCase):
         self.assertEqual(preview_order["side"], "SELL")
         self.assertEqual(preview_order["quantity"], "0.01")
         self.assertEqual(preview_order["new_client_order_id"], "monitor_mon_order_baseline_live")
+        self.assertEqual(results[0]["exchange_response"]["order_id"], "9101")
+        self.assertNotIn("request_identity", results[0]["exchange_response"])
+
+    def test_run_live_once_rechecks_fixed_close_quantity_before_trader_preview(self) -> None:
+        task = {
+            "task_id": "mon_short_at_recheck",
+            "task_type": "position_pnl_monitor", "profile": "demo", "trading_mode": "live",
+            "symbol": "BTCUSDT", "position_side": "LONG",
+            "condition": {"metric": "unrealized_pnl", "operator": ">=", "threshold": "1"},
+            "action": {"type": "market_close", "target": "LONG", "quantity": "0.002"},
+            "callback": {"type": "current_thread"},
+        }
+        position = {"symbol": "BTCUSDT", "side": "LONG", "quantity": "0.003", "unrealized_pnl": "2"}
+        account = {**MONITOR_ACCOUNT_RECEIPT, "positions": [position], "partial": False}
+        recheck = account | {"positions": [position | {"quantity": "0.001"}]}
+
+        with tempfile.TemporaryDirectory() as tempdir, mock.patch.dict(
+            os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}
+        ):
+            with mock.patch.object(monitor, "_run_json_command", return_value=recheck):
+                with self.assertRaisesRegex(monitor.MonitorInputError, "insufficient_close_quantity"):
+                    monitor.prepare_live_confirmation(task, duration_seconds=60)
+            self._confirm_bound_account(task)
+            with mock.patch.object(
+                monitor, "_run_json_command", side_effect=[account, recheck, {}]
+            ) as runner:
+                results = monitor.run_live_once(confirm_live=True, now_ms=2000)
+
+        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(results[0]["status"], "active")
+        self.assertEqual(results[0]["result"]["reason"], "insufficient_close_quantity")
+        self.assertNotIn("close_order", results[0]["result"])
+
+    def test_single_close_summary_does_not_take_order_id_from_another_client_order(self) -> None:
+        receipt = {
+            "ok": True,
+            "status": "accepted",
+            "request_identity": {"client_order_id": "another-close"},
+            "upstream_order_id": "9101",
+            "id": "9999",
+        }
+        summary = monitor._exchange_response_summary(receipt, client_order_id="owned-close")
+        self.assertNotIn("order_id", summary)
 
     def test_run_live_once_allows_demo_known_degraded_payload_and_uses_confirm_demo(self) -> None:
         task_json = {
@@ -2156,6 +2839,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "trading_mode": "demo",
             "environment": {"trading_mode": "demo", "uses_real_funds": False},
             "positions": [
@@ -2176,7 +2860,7 @@ class MonitorTaskTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tempdir:
             with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
-                self._prepare_and_confirm(task_json, now_ms=1000)
+                self._confirm_bound_account(task_json)
                 with mock.patch.object(
                     monitor,
                     "_run_json_command",
@@ -2217,6 +2901,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -2231,7 +2916,7 @@ class MonitorTaskTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tempdir:
             with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
-                self._prepare_and_confirm(task_json, now_ms=1000)
+                self._confirm_bound_account(task_json)
                 with mock.patch.object(
                     monitor,
                     "_run_json_command",
@@ -2276,6 +2961,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -2293,7 +2979,8 @@ class MonitorTaskTests(unittest.TestCase):
                 for suffix in ("a", "b"):
                     task = dict(base_task)
                     task["task_id"] = f"mon_duplicate_{suffix}"
-                    self._prepare_and_confirm(task, now_ms=1000)
+                    task["profile"] = "demo" if suffix == "a" else "profile-id"
+                    self._confirm_bound_account(task)
                 with mock.patch.object(
                     monitor,
                     "_run_json_command",
@@ -2339,6 +3026,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -2357,6 +3045,7 @@ class MonitorTaskTests(unittest.TestCase):
                     monitor,
                     "_run_json_command",
                     return_value={
+                        **MONITOR_ACCOUNT_RECEIPT,
                         "positions": [
                             {
                                 "symbol": "BTCUSDT",
@@ -2405,6 +3094,136 @@ class MonitorTaskTests(unittest.TestCase):
         self.assertIn("task_cancelled", [event["event_type"] for event in events])
         self.assertNotIn("live_order_submitted", [event["event_type"] for event in events])
 
+    def test_live_confirmation_does_not_authorize_a_replacement_position(self) -> None:
+        task = {
+            "task_id": "mon_confirmed_position",
+            "task_type": "position_pnl_monitor",
+            "profile": "main",
+            "trading_mode": "live",
+            "symbol": "BTCUSDT",
+            "position_side": "LONG",
+            "condition": {"metric": "unrealized_pnl", "operator": ">", "threshold": "0"},
+            "action": {"type": "market_close", "target": "LONG"},
+            "callback": {"type": "current_thread"},
+        }
+        original = {
+            **MONITOR_ACCOUNT_RECEIPT,
+            "positions": [{
+                "symbol": "BTCUSDT", "side": "LONG", "quantity": "0.01",
+                "unrealized_pnl": "1", "position_id": "101",
+            }],
+            "partial": False,
+            "degraded_reasons": [],
+        }
+        replacement = {
+            **original,
+            "positions": [dict(original["positions"][0], position_id="102")],
+        }
+        for first_read, second_read, expected_submissions in (
+            (replacement, replacement, 0), (original, replacement, 0), (original, original, 1)
+        ):
+            with self.subTest(
+                first_position=first_read["positions"][0]["position_id"],
+                second_position=second_read["positions"][0]["position_id"],
+            ):
+                with (
+                    tempfile.TemporaryDirectory() as tempdir,
+                    mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}),
+                ):
+                    with mock.patch.object(monitor, "_run_json_command", return_value=original):
+                        prepared = monitor.prepare_live_confirmation(task, duration_seconds=1, now_ms=1000)
+                    with mock.patch.object(
+                        monitor,
+                        "_run_json_command",
+                        side_effect=[
+                            first_read, second_read,
+                            {"intent_id": "intent-close", "risk_signature": "sig-close"},
+                            {"ok": True, "orderId": "9001"},
+                        ],
+                    ) as runner:
+                        result = monitor.confirm_and_run_live_loop(
+                            prepared["task"],
+                            confirm_monitor=True,
+                            confirmation_token=prepared["confirmation_token"],
+                            confirm_live=True,
+                            duration_seconds=1,
+                            sleep_seconds=0,
+                            now_ms=2000,
+                        )
+
+                loop = result["loop_result"]
+                self.assertEqual(loop["submitted_count"], expected_submissions)
+                if expected_submissions:
+                    self.assertEqual(result["confirmed_task"]["status"], "completed")
+                    self.assertEqual(loop["iterations"][0]["results"][0]["status"], "completed")
+                    self.assertNotIn("exchange_response", result["confirmed_task"])
+                else:
+                    self.assertEqual(
+                        loop["iterations"][0]["results"][0]["result"]["reason"],
+                        "confirmed_position_changed",
+                    )
+                    self.assertTrue(all("collect-account-risk" in call.args[0] for call in runner.call_args_list))
+
+    def test_plain_confirm_keeps_the_saved_live_position_id(self) -> None:
+        task = {
+            "task_id": "mon_plain_confirm_bound",
+            "task_type": "position_pnl_monitor",
+            "profile": "main",
+            "trading_mode": "live",
+            "symbol": "BTCUSDT",
+            "position_side": "LONG",
+            "condition": {"metric": "unrealized_pnl", "operator": ">", "threshold": "0"},
+            "action": {"type": "market_close", "target": "LONG"},
+            "callback": {"type": "current_thread"},
+        }
+        payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
+            "positions": [{
+                "symbol": "BTCUSDT", "side": "LONG", "quantity": "0.01",
+                "unrealized_pnl": "1", "position_id": "101",
+            }],
+            "partial": False,
+            "degraded_reasons": [],
+        }
+        for replacement_id in (None, "102"):
+            with (
+                self.subTest(replacement_id=replacement_id),
+                tempfile.TemporaryDirectory() as tempdir,
+                mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}),
+            ):
+                with mock.patch.object(monitor, "_run_json_command", return_value=payload):
+                    prepared = monitor.prepare_live_confirmation(task, duration_seconds=1, now_ms=1000)
+                original = prepared["task"]
+                token = prepared["confirmation_token"]
+                changed = (
+                    None if replacement_id is None
+                    else dict(original["live_position_confirmation"], position_id=replacement_id)
+                )
+                with self.assertRaisesRegex(monitor.MonitorInputError, "confirmed position ID"):
+                    monitor.confirm_task(
+                        dict(original, live_position_confirmation=changed),
+                        confirm_monitor=True,
+                        confirmation_token=token,
+                        now_ms=2000,
+                    )
+                self.assertEqual(monitor.load_tasks()[0]["status"], "draft")
+
+                accepted = monitor.confirm_task(
+                    original, confirm_monitor=True, confirmation_token=token, now_ms=2001
+                )
+                self.assertEqual(accepted["live_position_confirmation"]["position_id"], "101")
+
+                # A task saved by an older client must still agree with the consumed confirmation.
+                with monitor._connect() as conn:
+                    monitor._upsert_task(
+                        conn, dict(accepted, live_position_confirmation=changed), updated_at_ms=2001
+                    )
+                with mock.patch.object(monitor, "_run_json_command", return_value=payload) as runner:
+                    result = monitor.run_live_once(confirm_live=True, task_id=accepted["task_id"], now_ms=3000)
+                runner.assert_not_called()
+                self.assertEqual(result[0]["status"], "review_required")
+                self.assertEqual(result[0]["result"]["reason"], "missing_monitor_confirmation")
+
     def test_confirm_and_run_live_loop_accepts_order_baseline_monitor(self) -> None:
         task_json = {
             "task_id": "mon_order_baseline_combined",
@@ -2427,6 +3246,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [{"symbol": "BTCUSDT", "side": "LONG", "quantity": "0.05"}],
             "market_snapshot": {"current_price": "70010"},
             "degraded_reasons": [],
@@ -2526,6 +3346,7 @@ class MonitorTaskTests(unittest.TestCase):
                     "unrealized_pnl": "4.2",
                 }
                 account_payload = {
+                    **MONITOR_ACCOUNT_RECEIPT,
                     "positions": [
                         {
                             "symbol": "BTCUSDT",
@@ -2575,6 +3396,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -2627,6 +3449,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -2693,6 +3516,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -2707,7 +3531,7 @@ class MonitorTaskTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tempdir:
             with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
-                self._prepare_and_confirm(task_json, now_ms=1000)
+                self._confirm_bound_account(task_json)
                 with mock.patch.object(
                     monitor,
                     "_run_json_command",
@@ -2750,6 +3574,7 @@ class MonitorTaskTests(unittest.TestCase):
             "callback": {"type": "current_thread"},
         }
         account_payload = {
+            **MONITOR_ACCOUNT_RECEIPT,
             "positions": [
                 {
                     "symbol": "BTCUSDT",
@@ -2764,7 +3589,7 @@ class MonitorTaskTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tempdir:
             with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
-                confirmed = self._prepare_and_confirm(task_json, now_ms=1000)
+                confirmed = self._confirm_bound_account(task_json)
                 with mock.patch.object(
                     monitor,
                     "_run_json_command",
