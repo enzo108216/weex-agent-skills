@@ -1036,6 +1036,51 @@ class WeexPartnerApiContractTests(unittest.TestCase):
         self.assertEqual(result["error"]["code"], "invalid_expected_environment")
         self.assertIsNone(result["environment"])
 
+    def test_continuation_profile_mismatch_stops_before_mcp_execution(self) -> None:
+        partner = self.require_partner()
+        result = partner.execute_partner_request(
+            {
+                "endpoint": "partner.verify-referrals",
+                "profile": "reused-label",
+                "expected_profile_id": "original-id",
+                "expected_environment": "partner_production",
+                "query": {"userIds": "10001"},
+                "body": {},
+            },
+            profile_resolver=lambda _ref: SimpleNamespace(
+                profile_id="different-id", name="reused-label", spot_base_url="",
+            ),
+            preflight=lambda **_kwargs: None,
+            mcp_executor=lambda **_kwargs: self.fail("MCP must not be called for a different profile"),
+            timeout=1.0,
+            environ={},
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "continuation_profile_mismatch")
+        self.assertEqual(result["environment"], "partner_production")
+
+    def test_invalid_expected_account_binding_is_rejected_before_local_preflight(self) -> None:
+        partner = self.require_partner()
+        result = partner.execute_partner_request(
+            {
+                "endpoint": "partner.verify-referrals",
+                "profile": "main",
+                "expected_account_binding": "not-a-binding",
+                "query": {"userIds": "10001"},
+                "body": {},
+            },
+            profile_resolver=lambda _ref: self.fail("profile must not be resolved"),
+            preflight=lambda **_kwargs: self.fail("preflight must not be attempted"),
+            mcp_executor=lambda **_kwargs: self.fail("MCP must not be called"),
+            timeout=1.0,
+            environ={},
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["category"], "local_policy")
+        self.assertEqual(result["error"]["code"], "invalid_expected_account_binding")
+        self.assertIn("page 1", result["error"]["recovery_action"])
+
     def test_non_scalar_expected_environment_is_a_stable_local_policy_error(self) -> None:
         partner = self.require_partner()
         for value in ([], {}):

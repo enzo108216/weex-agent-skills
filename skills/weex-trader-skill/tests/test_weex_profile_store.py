@@ -22,6 +22,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import weex_profile_store as store  # noqa: E402
+import weex_vault_agent as vault_agent  # noqa: E402
 
 
 @unittest.skipUnless(platform.system() == "Linux", "Linux vault tests require Linux")
@@ -874,6 +875,100 @@ class ApplicationVaultApprovalKeyTests(unittest.TestCase):
 
 
 class ProfileStoreCredentialBackendTests(unittest.TestCase):
+    def test_demo_profile_metadata_roundtrips_independently_from_live_routes(self) -> None:
+        for demo_base_url in ("https://api-sim.weex.com", "https://stg-api-sim.weex.tech", ""):
+            with (
+                self.subTest(demo_base_url=demo_base_url),
+                tempfile.TemporaryDirectory() as directory,
+                mock.patch.dict(os.environ, {"WEEX_TRADER_SKILL_HOME": directory}),
+            ):
+                profile = store.ProfileMetadata(
+                    profile_id="profile-main",
+                    name="main",
+                    spot_base_url="https://api-spot.weex.com",
+                    contract_base_url="https://api-contract.weex.com",
+                )
+                profile.demo_base_url = demo_base_url
+
+                store.save_profile_metadata(profile, set_default=True)
+
+                saved = json.loads(store.metadata_path().read_text(encoding="utf-8"))["profiles"][profile.profile_id]
+                self.assertEqual(saved.get("demo_base_url"), demo_base_url)
+                self.assertEqual(saved["spot_base_url"], profile.spot_base_url)
+                self.assertEqual(saved["contract_base_url"], profile.contract_base_url)
+                self.assertEqual(store.get_profile_by_id(profile.profile_id), profile)
+
+    def test_upsert_preserves_omitted_demo_route_and_keeps_explicit_empty(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.dict(os.environ, {"WEEX_TRADER_SKILL_HOME": directory}),
+            mock.patch.object(store, "_profile_id_has_credentials", return_value=True),
+            mock.patch.object(store, "save_profile_credentials") as write_credentials,
+        ):
+            profile = store.ProfileMetadata(profile_id="profile-main", name="main")
+            profile.demo_base_url = "https://stg-api-sim.weex.tech"
+            store.save_profile_metadata(profile)
+
+            edited = store.upsert_profile(name="main", profile_id=profile.profile_id, description="updated")
+            self.assertEqual(getattr(edited, "demo_base_url", None), profile.demo_base_url)
+            cleared = store.upsert_profile(name="main", profile_id=profile.profile_id, demo_base_url="")
+            self.assertEqual(cleared.demo_base_url, "")
+            retained = store.upsert_profile(name="main", profile_id=profile.profile_id, description="edited again")
+            self.assertEqual(retained.demo_base_url, "")
+            self.assertEqual(store.load_metadata_store()["profiles"][profile.profile_id]["demo_base_url"], "")
+            write_credentials.assert_not_called()
+
+    def test_legacy_demo_route_remains_in_contract_metadata_without_migration(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.dict(os.environ, {"WEEX_TRADER_SKILL_HOME": directory}),
+            mock.patch.object(store, "_profile_id_has_credentials", return_value=True),
+            mock.patch.object(store, "save_profile_credentials") as write_credentials,
+        ):
+            metadata = {
+                "version": 2,
+                "default_profile_id": "legacy",
+                "profiles": {"legacy": {
+                    "id": "legacy", "name": "main", "contract_base_url": "https://stg-api-sim.weex.tech",
+                }},
+            }
+            store.metadata_path().write_text(json.dumps(metadata), encoding="utf-8")
+
+            original = store.get_profile_by_id("legacy")
+            self.assertEqual(original.contract_base_url, "https://stg-api-sim.weex.tech")
+            self.assertIsNone(getattr(original, "demo_base_url", "missing field"))
+            edited = store.upsert_profile(name="main", profile_id="legacy", description="metadata only")
+            self.assertEqual(edited.contract_base_url, original.contract_base_url)
+            self.assertIsNone(edited.demo_base_url)
+            saved = json.loads(store.metadata_path().read_text(encoding="utf-8"))["profiles"]["legacy"]
+            self.assertNotIn("demo_base_url", saved)
+            write_credentials.assert_not_called()
+
+    def test_demo_profile_rejects_unsupported_origins_before_writing(self) -> None:
+        for route in (
+            "https://api-contract.weex.com",
+            "https://api-sim.weex.com/gateway",
+            "https://api-sim.weex.com:8443",
+            "https://api-sim.weex.com?mode=demo",
+        ):
+            with (
+                self.subTest(route=route),
+                mock.patch.object(store, "get_profile", return_value=None),
+                mock.patch.object(store, "save_profile_credentials") as write_credentials,
+                mock.patch.object(store, "_save_metadata_store") as write_metadata,
+            ):
+                profile = store.ProfileMetadata(profile_id="profile-main", name="main")
+                profile.demo_base_url = route
+                with self.assertRaises(store.ProfileError):
+                    store.save_profile_metadata(profile)
+                with self.assertRaises(store.ProfileError):
+                    store.upsert_profile(
+                        name="main", demo_base_url=route,
+                        api_key="fixture-key", api_secret="fixture-secret", api_passphrase="fixture-passphrase",
+                    )
+                write_credentials.assert_not_called()
+                write_metadata.assert_not_called()
+
     def test_upsert_profile_rejects_non_weex_custom_base_url_before_saving(self) -> None:
         with mock.patch.object(store, "get_profile", return_value=None), mock.patch.object(
             store,
@@ -893,6 +988,54 @@ class ProfileStoreCredentialBackendTests(unittest.TestCase):
         self.assertIn("contract_base_url", str(exc_info.exception))
         save_credentials_mock.assert_not_called()
         save_metadata_mock.assert_not_called()
+
+    def test_profile_save_rejects_supported_host_with_path_before_writing(self) -> None:
+        for field, route in (
+            ("spot_base_url", "https://api-spot.weex.com/gateway"),
+            ("contract_base_url", "https://api-contract.weex.com//"),
+        ):
+            with (
+                self.subTest(field=field),
+                mock.patch.object(store, "get_profile", return_value=None),
+                mock.patch.object(store, "save_profile_credentials") as write_credentials,
+                mock.patch.object(store, "_profile_id_has_credentials", return_value=True),
+                mock.patch.object(store, "save_profile_metadata") as write_metadata,
+            ):
+                with self.assertRaisesRegex(store.ProfileError, "path prefix"):
+                    store.upsert_profile(
+                        name="main",
+                        api_key="fixture-key",
+                        api_secret="fixture-secret",
+                        api_passphrase="fixture-passphrase",
+                        **{field: route},
+                    )
+                write_credentials.assert_not_called()
+                write_metadata.assert_not_called()
+
+    def test_legacy_profile_prefix_remains_readable_but_edit_requires_corrected_origin(self) -> None:
+        profile_id = "legacy"
+        route = "https://api-spot.weex.com/legacy-gateway"
+        metadata = {
+            "version": 2,
+            "default_profile_id": profile_id,
+            "profiles": {profile_id: {"id": profile_id, "name": "main", "spot_base_url": route}},
+        }
+        with (
+            mock.patch.object(store, "load_metadata_store", return_value=metadata),
+            mock.patch.object(store, "_profile_id_has_credentials", return_value=True),
+            mock.patch.object(store, "save_profile_metadata") as write_metadata,
+        ):
+            original = store.get_profile_by_id(profile_id)
+            self.assertEqual(original.spot_base_url, route)
+            with self.assertRaisesRegex(store.ProfileError, "path prefix"):
+                store.upsert_profile(name="main", profile_id=profile_id, description="edited")
+            write_metadata.assert_not_called()
+
+            edited = store.upsert_profile(
+                name="main", profile_id=profile_id, description="edited", spot_base_url="https://api-spot.weex.com",
+            )
+            self.assertEqual(edited.spot_base_url, "https://api-spot.weex.com")
+            write_metadata.assert_called_once()
 
     def test_save_profile_credentials_uses_atomic_vault_update_for_encrypted_file_backend(self) -> None:
         credentials = store.ProfileCredentials(
@@ -962,6 +1105,97 @@ class ProfileStoreInterpreterSelectionTests(unittest.TestCase):
         argv = popen_mock.call_args.args[0]
         self.assertEqual(argv[0], sys.executable)
         self.assertNotEqual(argv[0], "C:\\fake\\python.exe")
+
+    def test_vault_agent_keeps_eof_framing_and_rejects_an_oversized_message(self) -> None:
+        connection = mock.Mock()
+        request = {"action": "ping", "token": "fixture-token"}
+        message = json.dumps(request, indent=2).encode("utf-8")
+        first_line, _, rest = message.partition(b"\n")
+        connection.recv.side_effect = [first_line + b"\n", rest, b""]
+        self.assertEqual(vault_agent._read_request(connection), request)
+        self.assertEqual(connection.recv.call_count, 3)
+
+        oversized = bytearray(json.dumps({**request, "padding": "x" * 4096}).encode("utf-8"))
+
+        def recv(size):
+            chunk = bytes(oversized[:size])
+            del oversized[:size]
+            return chunk
+
+        connection.recv.side_effect = recv
+        with self.assertRaises(ValueError):
+            vault_agent._read_request(connection)
+
+    def test_vault_agent_read_deadline_applies_across_successful_chunks(self) -> None:
+        connection = mock.Mock()
+        ticks = [0.0]
+        chunks = iter((b'{"action":', b'"ping"}', b""))
+
+        def recv(_size):
+            ticks[0] += store.VAULT_AGENT_CONNECT_TIMEOUT_SECONDS * 0.6
+            return next(chunks)
+
+        connection.recv.side_effect = recv
+        with mock.patch.object(store.time, "monotonic", side_effect=lambda: ticks[0]):
+            with self.assertRaises(TimeoutError):
+                vault_agent._read_request(connection)
+
+    def test_vault_client_limits_response_without_changing_half_close_protocol(self) -> None:
+        connection = mock.MagicMock()
+        connection.__enter__.return_value = connection
+        oversized = bytearray(json.dumps({"ok": True, "padding": "x" * 4096}).encode("utf-8"))
+
+        def recv(size):
+            chunk = bytes(oversized[:size])
+            del oversized[:size]
+            return chunk
+
+        connection.recv.side_effect = recv
+        descriptor = {"host": "127.0.0.1", "port": 1234, "token": "fixture-token"}
+        with mock.patch.object(store.socket, "create_connection", return_value=connection):
+            result = store._request_vault_session("ping", cleanup_on_failure=False, session=descriptor)
+
+        self.assertIsNone(result)
+        connection.shutdown.assert_called_once_with(store.socket.SHUT_WR)
+        self.assertEqual(json.loads(connection.sendall.call_args.args[0]), {"action": "ping", "token": "fixture-token"})
+
+    def test_vault_agent_survives_peer_errors_without_changing_token_or_shutdown(self) -> None:
+        def peer(action, token, *, broken=False):
+            connection = mock.MagicMock()
+            connection.__enter__.return_value = connection
+            connection.recv.side_effect = [json.dumps({"action": action, "token": token}).encode("utf-8"), b""]
+            if broken:
+                connection.sendall.side_effect = BrokenPipeError("fixture peer left")
+            return connection
+
+        timeout_peer = peer("ping", "fixture-token", broken=True)
+        timeout_peer.recv.side_effect = TimeoutError("fixture read deadline")
+        malformed_peer = peer("ping", "fixture-token", broken=True)
+        malformed_peer.recv.side_effect = [b"not a JSON message", b""]
+        denied_peer = peer("get_key", "wrong-token")
+        live_peer = peer("ping", "fixture-token")
+        shutdown_peer = peer("shutdown", "fixture-token", broken=True)
+        server = mock.Mock()
+        server.getsockname.return_value = ("127.0.0.1", 1234)
+        server.accept.side_effect = [
+            (connection, None) for connection in (timeout_peer, malformed_peer, denied_peer, live_peer, shutdown_peer)
+        ]
+        with (
+            mock.patch.object(vault_agent.socket, "socket", return_value=server),
+            mock.patch.object(vault_agent, "_read_bootstrap_key", return_value="fixture-key"),
+            mock.patch.object(vault_agent.secrets, "token_urlsafe", return_value="fixture-token"),
+            mock.patch.object(vault_agent, "_safe_remove_session_file") as remove,
+            mock.patch.object(store, "_ensure_private_dir"),
+            mock.patch.object(store, "_atomic_write_text"),
+        ):
+            self.assertEqual(vault_agent.main(["--session-file", str(Path(self.tempdir.name) / "fixture.json")]), 0)
+
+        self.assertEqual(server.accept.call_count, 5)
+        self.assertEqual(json.loads(denied_peer.sendall.call_args.args[0]), {"ok": False, "error": "invalid token"})
+        self.assertTrue(json.loads(live_peer.sendall.call_args.args[0])["ok"])
+        self.assertEqual(json.loads(shutdown_peer.sendall.call_args.args[0]), {"ok": True})
+        server.close.assert_called_once()
+        remove.assert_called_once()
 
     def test_write_vault_session_key_replaces_existing_managed_agent(self) -> None:
         fake_session_path = Path(self.tempdir.name) / "vault.session.json"

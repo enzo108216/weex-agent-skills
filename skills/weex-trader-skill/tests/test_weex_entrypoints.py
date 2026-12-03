@@ -279,6 +279,42 @@ runpy.run_path(script_path, run_name="__main__")
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(completed.stdout, "zh")
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash process control")
+    def test_linux_profile_wizard_stops_at_end_of_input(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            work = Path(tempdir)
+            fake_bin = work / "bin"
+            fake_bin.mkdir()
+            self.write_shell_script(fake_bin / "uname", "#!/usr/bin/env bash\nprintf 'Linux\n'\n")
+            for name in ("weex_linux_profile_wizard_en.sh", "weex_linux_profile_wizard_common.sh"):
+                self.write_shell_script(work / name, (SCRIPTS / name).read_text(encoding="utf-8"))
+            (work / "weex_vault_en.py").write_text("print('{\"action_required\": null}')\n", encoding="utf-8")
+            (work / "weex_profiles_en.py").write_text("print('profile save was invoked')\n", encoding="utf-8")
+            env = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+                       WEEX_TRADER_SKILL_HOME=str(work / "unused-config"))
+
+            for field, inputs in (
+                ("profile name", ""),
+                ("description", "fixture\n"),
+                ("contract URL", "fixture\n\n"),
+                ("spot URL", "fixture\n\n\n"),
+                ("set default", "fixture\n\n\n\n"),
+            ):
+                with self.subTest(field=field), subprocess.Popen(
+                    ["bash", str(work / "weex_linux_profile_wizard_en.sh")],
+                    env=env, cwd=work, text=True, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                ) as proc:
+                    try:
+                        stdout, stderr = proc.communicate(inputs, timeout=2)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.communicate()
+                        self.fail("wizard did not stop at end of input")
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertEqual(stderr.strip(), "Error: Input ended before profile setup was complete.")
+                    self.assertNotIn("profile save was invoked", stdout)
+
     def test_default_unittest_command_discovers_repo_tests(self) -> None:
         if os.getenv("WEEX_SKIP_DEFAULT_DISCOVERY_SELFTEST") == "1":
             self.skipTest("avoid recursive default unittest self-check")

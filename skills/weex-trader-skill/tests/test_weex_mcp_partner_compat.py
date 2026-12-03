@@ -9,6 +9,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,6 +66,11 @@ class FakeGateway:
         self.transport_meta = transport_meta
         self.init_kwargs = kwargs
         self.calls: list[tuple[str, dict[str, object]]] = []
+        self.binding_requests: list[str | None] = []
+
+    def bind_read_account(self, expected: str | None) -> str:
+        self.binding_requests.append(expected)
+        return "sha256:" + "a" * 64
 
     def call_typed_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
         self.calls.append((name, copy.deepcopy(arguments)))
@@ -165,6 +171,26 @@ class McpPartnerCompatTests(unittest.TestCase):
             mapping_loader=lambda: copy.deepcopy(self.mapping),
         )
 
+    def test_local_vault_failures_keep_legacy_recovery_without_masking_contract_failures(self) -> None:
+        from weex_mcp_gateway import McpGatewayError
+
+        entry = mapping_entry(self.mapping, "partner.verify-referrals")
+        for code, expected_category, expected_code in (
+            ("binding_key_required", "profile_vault", "vault_credentials_unavailable"),
+            ("credential_resolution_failed", "profile_vault", "vault_credentials_unavailable"),
+            ("mcp_contract_mismatch", "runtime_preflight", "mcp_contract_mismatch"),
+        ):
+            with self.subTest(code=code):
+                facade = self.facade(FakeGateway({}))
+                with mock.patch.object(facade, "_get_gateway", side_effect=McpGatewayError(code, "Local preflight failed.")):
+                    result = facade.execute(endpoint=endpoint_from_mapping(entry), query={"userIds": "10001"}, body={})
+                self.assertIsNone(result["status"])
+                self.assertEqual(result["error"]["category"], expected_category)
+                self.assertEqual(result["error"]["code"], expected_code)
+                self.assertFalse(result["retry"]["automatic"])
+                if expected_category == "profile_vault":
+                    self.assertIn("unlock the Application Vault", result["error"]["recovery_action"])
+
     def test_verify_referrals_maps_comma_ids_and_restores_legacy_success_envelope(self) -> None:
         entry = mapping_entry(self.mapping, "partner.verify-referrals")
         gateway = FakeGateway(
@@ -197,6 +223,8 @@ class McpPartnerCompatTests(unittest.TestCase):
             body={},
         )
 
+        self.assertEqual(gateway.binding_requests, [None])
+        self.assertEqual(result["account_binding"], "sha256:" + "a" * 64)
         self.assertEqual(
             gateway.calls,
             [

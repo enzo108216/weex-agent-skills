@@ -66,6 +66,7 @@ class LocalMcpPartnerSettings:
     environment: str
     timeout_seconds: float
     locale: str
+    expected_account_binding: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.profile_id, str) or not self.profile_id:
@@ -157,11 +158,28 @@ class McpPartnerFacade:
                 message=exc.message,
             )
         try:
-            wrapped = self._get_gateway().call_typed_tool(
+            gateway = self._get_gateway()
+            account_binding = gateway.bind_read_account(self.settings.expected_account_binding)
+            wrapped = gateway.call_typed_tool(
                 str(operation["target"]["tool"]),
                 arguments,
             )
         except McpGatewayError as exc:
+            if exc.code == "reconciliation_binding_mismatch":
+                return self._local_failure(
+                    operation,
+                    category="local_policy",
+                    code="continuation_account_binding_mismatch",
+                    message="The saved Partner account or API route changed.",
+                    recovery_action="Restart the Partner query from page 1 without the continuation.",
+                )
+            if exc.code in {"binding_key_required", "credential_resolution_failed"}:
+                return self._local_failure(
+                    operation,
+                    category="profile_vault",
+                    code="vault_credentials_unavailable",
+                    message="Saved profile credentials could not be loaded from the Application Vault.",
+                )
             return self._local_failure(
                 operation,
                 category="runtime_preflight",
@@ -178,7 +196,10 @@ class McpPartnerFacade:
             )
         payload, transport_meta = unwrapped
         if payload["ok"]:
-            return self._success(operation, payload, transport_meta=transport_meta)
+            result = self._success(operation, payload, transport_meta=transport_meta)
+            if result["ok"]:
+                result["account_binding"] = account_binding
+            return result
         return self._error(operation, payload, transport_meta=transport_meta)
 
     def _operation(self, endpoint: Any) -> dict[str, Any]:
@@ -361,6 +382,7 @@ class McpPartnerFacade:
         category: str,
         code: str,
         message: str,
+        recovery_action: str | None = None,
     ) -> dict[str, Any]:
         result = self._base_envelope(operation)
         result.update(
@@ -374,7 +396,7 @@ class McpPartnerFacade:
                     "http_status": None,
                     "code": code,
                     "message": message,
-                    "recovery_action": _RECOVERY_ACTIONS[category],
+                    "recovery_action": recovery_action or _RECOVERY_ACTIONS[category],
                 },
             }
         )

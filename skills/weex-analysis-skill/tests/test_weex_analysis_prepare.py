@@ -209,12 +209,14 @@ class PrepareReplayTests(unittest.TestCase):
             "notice": "This operation targets WEEX futures demo mode.",
         }
         payload["account_scope"] = "sim_futures"
+        payload["amount_asset"] = "USDT"
 
         result = prep.prepare_replay_payload(payload, symbols={"BTCUSDT"})
 
         self.assertEqual(result["trading_mode"], "demo")
         self.assertEqual(result["environment"], payload["environment"])
         self.assertEqual(result["account_scope"], "sim_futures")
+        self.assertEqual(result["amount_asset"], "USDT")
 
     def test_prepare_replay_account_scope_filter_inherits_top_level_scope(self) -> None:
         payload = {

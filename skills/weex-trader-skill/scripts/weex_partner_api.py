@@ -562,6 +562,31 @@ def execute_partner_request(
     profile_ref = str(payload.get("profile", "")).strip()
     if not profile_ref:
         raise PartnerPolicyError("Partner requests require a saved profile name or ID")
+    expected_profile_id = payload.get("expected_profile_id")
+    if expected_profile_id is not None and (
+        not isinstance(expected_profile_id, str) or not expected_profile_id.strip()
+    ):
+        return _local_failure(
+            endpoint=endpoint,
+            profile_ref=profile_ref,
+            category="local_policy",
+            code="invalid_expected_profile",
+            message="Expected Partner profile ID is invalid.",
+            recovery_action="Restart the Partner query to obtain a valid continuation.",
+        )
+    expected_account_binding = payload.get("expected_account_binding")
+    if expected_account_binding is not None and (
+        not isinstance(expected_account_binding, str)
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected_account_binding)
+    ):
+        return _local_failure(
+            endpoint=endpoint,
+            profile_ref=profile_ref,
+            category="local_policy",
+            code="invalid_expected_account_binding",
+            message="Expected Partner account binding is invalid.",
+            recovery_action="Restart the Partner query from page 1 without the continuation.",
+        )
     expected_environment = payload.get("expected_environment")
     if expected_environment is not None and (
         not isinstance(expected_environment, str)
@@ -676,14 +701,26 @@ def execute_partner_request(
             recovery_action="Refresh trader preflight/profile metadata and submit a request for the resolved environment.",
             environment=partner_environment,
         )
+    profile_id = str(getattr(profile, "profile_id", ""))
+    if expected_profile_id is not None and expected_profile_id != profile_id:
+        return _local_failure(
+            endpoint=endpoint,
+            profile_ref=profile_ref,
+            category="local_policy",
+            code="continuation_profile_mismatch",
+            message="Continuation resolved_profile_id does not match this query.",
+            recovery_action="Select the original saved profile or restart the Partner query.",
+            environment=partner_environment,
+        )
     try:
         settings = LocalMcpPartnerSettings(
-            profile_id=str(getattr(profile, "profile_id", "")),
+            profile_id=profile_id,
             profile_name=str(getattr(profile, "name", profile_ref)),
             origin=partner_origin,
             environment=partner_environment,
             timeout_seconds=effective_timeout,
             locale=str(payload.get("locale") or DEFAULT_LOCALE),
+            expected_account_binding=expected_account_binding,
         )
         if mcp_executor is None:
             result = McpPartnerFacade(settings=settings).execute(

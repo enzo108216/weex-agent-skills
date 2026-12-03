@@ -232,6 +232,58 @@ class McpReadBoundaryTests(unittest.TestCase):
 
 
 class ReplayCollectionTests(unittest.TestCase):
+    def test_normalized_fills_preserve_reported_assets_and_do_not_guess(self) -> None:
+        for market in ("spot", "futures"):
+            with self.subTest(market=market):
+                rows = aggregator._normalize_fills([
+                    {"symbol": "BTCUSDT", "commission": "0.01", "commissionAsset": "btc", "isMaker": True},
+                    {"symbol": "BTCUSDT", "commission": "1", "commissionAsset": None, "maker": False},
+                    {"symbol": "BTCUSDT", "commission": "0", "isMaker": None},
+                ], market)
+                self.assertEqual([row.get("commission_asset") for row in rows], ["BTC", None, None])
+                self.assertEqual([row.get("is_maker") for row in rows], [True, False, None])
+                self.assertTrue(all(row.get("realized_pnl_asset") is None for row in rows))
+
+    def test_replay_reports_missing_futures_realized_pnl_asset_without_guessing(self) -> None:
+        analysis_scripts = ROOT.parent / "weex-analysis-skill" / "scripts"
+        with mock.patch.object(sys, "path", [str(analysis_scripts), *sys.path]):
+            from weex_analysis_cli import analyze_replay
+
+        fetcher = mock.Mock()
+        fetcher.fetch_futures_balance.return_value = [{"asset": "USDT", "balance": "1000"}]
+        fetcher.fetch_futures_positions.return_value = []
+        fetcher.fetch_futures_orders.return_value = []
+        fetcher.fetch_futures_historical_pending_orders.return_value = []
+        fetcher.fetch_futures_klines.return_value = []
+        fetcher.fetch_futures_bills.return_value = {"items": [{
+            "billId": 31, "asset": "USDT", "symbol": "BTCUSDT", "income": "10",
+            "incomeType": "position_close_long", "time": 1710001800000,
+        }]}
+        common = {"symbol": "BTCUSDT", "positionSide": "LONG", "qty": "0.01",
+                  "commission": "0.5", "commissionAsset": "USDT", "maker": False}
+        opening = {**common, "id": 21, "orderId": 11, "side": "BUY", "price": "65000",
+                   "quoteQty": "650", "realizedPnl": "0", "time": 1710000000000}
+        closing = {**common, "id": 22, "orderId": 12, "side": "SELL", "price": "66000",
+                   "quoteQty": "660", "realizedPnl": "10", "time": 1710001800000}
+        reason = "futures_realized_pnl_asset_unavailable"
+        for explicit_asset, expected_net in ((None, None), ("USDT", 9.0), ("USDC", None)):
+            with self.subTest(explicit_asset=explicit_asset):
+                fetcher.fetch_futures_fills.return_value = [
+                    opening, {**closing, **({"realizedPnlAsset": explicit_asset} if explicit_asset else {})},
+                ]
+                payload = aggregator.TradeDataAggregator(fetcher=fetcher).collect_replay_payload(
+                    profile_name="fixture", market="futures", period="7d", symbol="BTCUSDT",
+                )
+                self.assertEqual(payload["reconstructed_closed_trade_count"], 1)
+                self.assertEqual(payload["fills"][1]["realized_pnl"], 10.0)
+                self.assertEqual(payload["fills"][1]["realized_pnl_asset"], explicit_asset)
+                self.assertEqual(payload["fills"][1]["commission_asset"], "USDT")
+                report = analyze_replay(payload)
+                self.assertEqual(report["metrics"]["net_pnl"], expected_net)
+                self.assertEqual(report["metrics"]["net_pnl_asset"], "USDT" if expected_net is not None else None)
+                self.assertEqual(reason in payload["degraded_reasons"], explicit_asset is None)
+                self.assertEqual(reason in report["degraded_reasons"], explicit_asset is None)
+
     def test_account_risk_normalizes_separated_position_identity(self) -> None:
         fetcher = mock.Mock()
         fetcher.fetch_futures_balance.return_value = []

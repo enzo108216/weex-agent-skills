@@ -140,7 +140,7 @@ Important:
 Use `profile_id` when the target may be ambiguous. Treat it as the stable account identity.
 
 - `list/show`: use `scripts/weex_profiles_zh.py list --pretty` / `show --profile <name-or-id> --pretty`, or the English variants.
-- `edit description` or `edit base URLs`: on Windows/macOS prefer the GUI for interactive editing; otherwise use `save --profile <existing-name> ...`.
+- `edit description` or `edit base URLs`: unlock the vault first. On Windows/macOS prefer the GUI for interactive editing; otherwise use `save --profile <existing-name> ...` without credential flags to keep the saved keys.
 - `rotate secrets`: use `save --profile <existing-name> --prompt-secrets` for interactive terminals, or `--secrets-stdin-json` / `--api-key-env` / `--api-secret-env` / `--api-passphrase-env` for automation.
 - `rename account`: prefer the GUI on Windows/macOS because it preserves the existing `profile_id`.
 - `delete account`: use `delete --profile <name-or-id>`.

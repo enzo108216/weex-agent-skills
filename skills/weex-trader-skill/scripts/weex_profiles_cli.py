@@ -220,7 +220,7 @@ def validate_base_url_arg(language: str, raw_url: Optional[str], label_key: str)
     if not raw_url.strip():
         return ""
     try:
-        return validate_weex_base_url(raw_url, label=t(language, label_key))
+        return validate_weex_base_url(raw_url, label=t(language, label_key), require_origin_only=True)
     except BaseUrlPolicyError as exc:
         raise ProfileError(exc.localized_message(language)) from exc
 

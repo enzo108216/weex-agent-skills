@@ -96,9 +96,12 @@ Collect or review the full profile parameter set, not only the minimum credentia
 - `api_secret`: required; WEEX Secret Key used to sign private requests
 - `api_passphrase`: required; WEEX API Passphrase paired with the key and secret
 - description / note: optional metadata for account purpose or permissions
-- `contract_base_url`: optional; leave empty to use `https://api-contract.weex.com`; custom values must be full `https://` URLs on `weex.com`, `*.weex.com`, `weex.tech`, or `*.weex.tech`
 - `spot_base_url`: optional; leave empty to use `https://api-spot.weex.com`; custom values must be full `https://` URLs on `weex.com`, `*.weex.com`, `weex.tech`, or `*.weex.tech`
+- `contract_base_url`: optional live contract address; leave empty to use `https://api-contract.weex.com`; custom values must be full `https://` URLs on `weex.com`, `*.weex.com`, `weex.tech`, or `*.weex.tech`
+- `demo_base_url`: optional futures demo address; leave empty to use `https://api-sim.weex.com`, or enter `https://stg-api-sim.weex.tech` for STG. Futures demo commands use this address when you pass `--trading-mode demo`.
 - whether to set it as default: optional workflow choice; if enabled, later private commands can omit `--profile`
+
+All three address fields are shown together and saved separately. Each profile still holds one set of API credentials. Use a separate profile when environments require different credentials.
 
 ## Typical GUI Tasks
 
@@ -107,15 +110,17 @@ Collect or review the full profile parameter set, not only the minimum credentia
 1. Initialize or unlock the global vault area.
 2. Enter the profile name.
 3. Fill in the API credentials and any optional metadata.
-4. Leave base URLs empty unless you intentionally need an override.
+4. Fill any of the Spot, Live Contract, and Demo Base URL fields you need to override. Leave each field empty to use its corresponding official default.
 5. Choose whether to make the profile the default.
 6. Save the profile and confirm the credential status is shown as saved.
 
 ### Edit Metadata
 
-1. Select the existing profile.
+1. Unlock the global vault area and select the existing profile.
 2. Change description or base URLs.
 3. Save without replacing secrets unless you actually mean to rotate them.
+
+Previously saved profiles with a standard simulator in `contract_base_url` remain demo only. Their Live Contract field is disabled. The old simulator address appears in the Demo field until you save a new address or clear it to use the official simulator.
 
 ### Rotate Secrets
 

@@ -24,7 +24,7 @@ npx skills add https://github.com/weex-labs/weex-agent-skills --all
 
 OpenClaw 用户不要使用上面的 `npx` 命令，请改用下方的 [Git 仓库与软链接流程](#安装或更新-openclaw)。
 
-2. 安装完成后，在 AI 工具里点名你要用的 skill：
+2. 使用 Python 3.11 或更新版本，在 Trader 的 Python 环境中[安装匹配的 MCP wheel](skills/weex-trader-skill/references/script-operations.md#installing-the-verified-mcp-wheel)。使用交付包中的配套 wheel；从源码安装时需另取匹配的 wheel。Trader 在本地运行，无需单独部署 MCP 服务或配置 Broker OAuth。安装后，在聊天中调用：
 
 ```text
 使用 $weex-trader-skill 查询 BTCUSDT 最新现货价格。
@@ -74,7 +74,7 @@ OpenClaw 用户不要使用上面的 `npx` 命令，请改用下方的 [Git 仓�
 - 单个 leg 和累计额度约束的是保守 U 估算值，不是请求金额或实际成交金额。订单一旦被接受，其估算额度会在本次授权期内持续占用，后续对账不会返还。
 - 授权过期或撤销只会阻止未来的自动预占；停用策略还会永久阻止该策略身份再次申请授权。这些操作不会取消、重试或修改已经提交到 WEEX 的订单。
 
-只有官方现货/合约操作且官方数据新鲜、完整时才能进入自动路径。批量 leg 先整组原子校验和预占，再记录策略、授权、usage、提交组、client order ID 与 WEEX order ID。订单被 WEEX 明确接受后，保守估算额度不会因后续对账返还；明确拒绝会释放预占；结果或映射不确定时转人工且不重试。全仓 TP/SL、无法证明的只减仓语义、陈旧/降级数据、缺少汇率/深度/杠杆/费率、超范围/超额、撤销或过期授权、状态冲突和未知操作都不会自动下单。
+只有官方现货/合约操作且官方数据新鲜、完整时才能进入自动路径。只读准备完成后，同一笔本地事务写入整组额度预占和执行授权。审计记录关联策略、授权、usage、提交组、client order ID 与 WEEX order ID。订单被 WEEX 明确接受后，保守估算额度不会因后续对账返还；明确拒绝会释放预占；结果或映射不确定时转人工且不重试。全仓 TP/SL、无法证明的只减仓语义、陈旧/降级数据、缺少汇率/深度/杠杆/费率、超范围/超额、撤销或过期授权、状态冲突和未知操作都不会自动下单。
 
 授权生命周期、`submit-auto`、恢复、事件和官方只读对账统一使用 `skills/weex-trader-skill/scripts/weex_auto_trade.py` 的 saved-profile JSON facade；策略通过子进程调用该 CLI，不直接 import 状态内核，也不能注入生产 risk/fact/submit 实现。原始凭据和直接写数据库都会被拒绝。本地 owner-only 权限、完整性检查和迁移只用于降低误用/损坏风险，不是身份认证，也不能防御控制同一 OS 用户、Agent 或 Vault 会话的攻击者。普通成功通知可以按 60 秒聚合，异常通知立即发送且只尝试一次。完整 JSON 命令见 [脚本操作说明](skills/weex-trader-skill/references/script-operations.md)。
 

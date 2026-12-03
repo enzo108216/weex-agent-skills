@@ -326,6 +326,8 @@ def _load_metadata_summary() -> dict[str, Any]:
             "spot_base_url": _clean_text(profile_raw.get("spot_base_url")),
             "api_key_hint": _clean_text(profile_raw.get("api_key_hint")),
         }
+        if "demo_base_url" in profile_raw:
+            profiles_by_id[profile_id]["demo_base_url"] = _clean_text(profile_raw["demo_base_url"])
 
     default_profile_id = _clean_text(raw.get("default_profile_id"))
     if default_profile_id and default_profile_id not in profiles_by_id:

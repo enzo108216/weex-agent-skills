@@ -332,7 +332,7 @@ def prepare_replay_payload(
         value = _copy_top_level_value(payload, key)
         if value not in (None, ""):
             prepared[key] = value
-    for key in ("period", "focus", "time_range"):
+    for key in ("period", "focus", "time_range", "amount_asset"):
         value = _copy_top_level_value(payload, key)
         if value not in (None, ""):
             prepared[key] = value
