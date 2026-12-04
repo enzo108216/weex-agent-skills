@@ -1582,6 +1582,11 @@
             }
           },
           {
+            "not": {
+              "required": [
+                "contract_versions"
+              ]
+            },
             "properties": {
               "confirmed_at": {
                 "oneOf": [
@@ -1667,6 +1672,16 @@
                     ]
                   }
                 ]
+              },
+              "reconciliation": {
+                "properties": {
+                  "status": {
+                    "const": "MANUAL_REVIEW_REQUIRED"
+                  }
+                },
+                "required": [
+                  "status"
+                ]
               }
             }
           }
@@ -1704,6 +1719,9 @@
         ]
       },
       "then": {
+        "required": [
+          "contract_versions"
+        ],
         "properties": {
           "confirmed_at": {
             "type": "null"
@@ -1907,11 +1925,6 @@
           },
           {
             "required": [
-              "contract_versions"
-            ]
-          },
-          {
-            "required": [
               "created_at"
             ]
           },
@@ -2017,9 +2030,6 @@
         },
         "state": {
           "enum": [
-            "NOT_SENT_TERMINAL",
-            "DEFINITIVE_REJECTION",
-            "ACCEPTED",
             "REVIEW_REQUIRED",
             "LEGACY_INVALIDATED"
           ]
@@ -2080,21 +2090,7 @@
         },
         "package": {
           "enum": [
-            "0.3.21",
-            "0.3.20",
-            "0.3.19",
-            "0.3.17",
-            "0.3.15",
-            "0.3.14",
-            "0.3.13",
-            "0.3.12",
-            "0.3.11",
-            "0.3.8",
-            "0.3.6",
-            "0.3.4",
-            "0.3.3",
-            "0.3.2",
-            "0.3.1"
+            "0.1.0"
           ]
         },
         "prepare": {
@@ -2591,7 +2587,7 @@
     "reconciliation",
     "legacy"
   ],
-  "schema_digest": "sha256:ec550919f42ba031cf33a1521b3d82b50449ffda2cf1e8421e32ccab92ab7547",
+  "schema_digest": "sha256:7858d18281f0ba3d50004fe1663fca9c30c3b7124f53143cb926d5ba165b41e5",
   "type": "object",
   "x-invariants": [
     "PreparedMutation is persisted byte-for-byte and is never reconstructed by the Skill.",
@@ -2605,7 +2601,7 @@
     "legacy previews are never converted into v2 grants.",
     "The legacy migration envelope stores only source metadata and reconciliation evidence; it never fabricates PreparedMutation, grant, binding, argument, digest, or request identity fields.",
     "PreparedMutation expires_at is Unix milliseconds and is never multiplied by 1000.",
-    "Recognized previous package records may be read and archived but cannot execute under the current pin."
+    "Records outside the current package and boundary contract are preserved for manual review and cannot execute or reconcile."
   ],
   "x-single-slot": {
     "blocking_states": [

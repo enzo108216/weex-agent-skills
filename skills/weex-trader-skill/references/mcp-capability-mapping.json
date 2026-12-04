@@ -9,22 +9,22 @@
   },
   "verified_mcp_candidate": {
     "official_repository": "https://github.com/weex-labs/weex-mcp",
-    "package_version": "0.3.21",
+    "package_version": "0.1.0",
     "tool_contract_version": "2",
     "manifest_version": 2,
-    "source_commit": "fc07f2a3714e07208bdfe574bdd7fb7d1eca3f75",
+    "source_commit": "3f6591ed006483805534de0234e4577f7d0bad52",
     "publication_status": "unpublished",
     "distribution_sha256": {
-      "wheel": "b3d61fa594b0a578d6955eb031262d8e28a6d08324be2922bbd902b43e0a3889",
-      "sdist": "1c6fb27e45cbff06cb80e08548f934641f96660752d52e6762b7a4ce63f82edb"
+      "wheel": "efcf4991ac0fc594f493d13d8c502932bd7178eb0cd2026985b508f5f0453e72",
+      "sdist": "27098df19e9cb561d23c240e5b8f9089e006ec721a1b953834f092e32a5f4ddc"
     },
     "installed_files_sha256": {
-      "weex_mcp-0.3.21.dist-info/METADATA": "bbe209a822f63106092ce66897dc03294c61590da50c886b329247ed6bcf24a5",
-      "weex_mcp-0.3.21.dist-info/WHEEL": "98e75747d0b7c0c568bfb71263c3d8f970b3a374a6996087bc642be5cb09a1aa",
-      "weex_mcp-0.3.21.dist-info/entry_points.txt": "8ef25d8ec863de94bf6faad751fa91b76b49f21557ef313b4e97e9ad319ad33e",
+      "weex_mcp-0.1.0.dist-info/METADATA": "830d7897e8df9d00fcb9ffcbdb8b37e06389f553aa443e30fe0f3725e795a57a",
+      "weex_mcp-0.1.0.dist-info/WHEEL": "98e75747d0b7c0c568bfb71263c3d8f970b3a374a6996087bc642be5cb09a1aa",
+      "weex_mcp-0.1.0.dist-info/entry_points.txt": "8ef25d8ec863de94bf6faad751fa91b76b49f21557ef313b4e97e9ad319ad33e",
       "weex_mcp/__init__.py": "fab23a6f0f8fc27f8ace462ba329ceddb4038172a0d37834259bb48a70b1c56e",
       "weex_mcp/__main__.py": "a0553febad8d7fbc0045285b4c15b92b9c0fa89470518c9acbb9f1ea5faeb657",
-      "weex_mcp/_version.py": "6c9acc6dd182c034e8b933bc606770a4613d1cda8b4efbaf4aab45964c37b4c5",
+      "weex_mcp/_version.py": "f94613a4af2546ecdcc3d0445a47411f22624bfbe3be0d0fd3a5a8db1b3efaeb",
       "weex_mcp/adapters/__init__.py": "171416c7190768cc65ee451f4af72fa6119a2bcf2ca224ea8d3653dfb4c28a90",
       "weex_mcp/adapters/account.py": "64380b9e64ca03e9c98e1b88aceae114408c07558a1158be79fb77cb1f7829bf",
       "weex_mcp/adapters/broker_oauth.py": "263f0fb0958b6ed69eb6de463c27856235f72bb699f18b7add31adbe6a6af418",
@@ -37,7 +37,7 @@
       "weex_mcp/audit.py": "a84645aa393ea8d38aa118401d2d0a3daa764104df2465441d4c308ce547b033",
       "weex_mcp/broker.py": "a96a4161121b45a02b68b3220a13703105d57dc4674d420a6909ea23ca96bcd0",
       "weex_mcp/cloud.py": "277b3d3c343a751b88b3d94d9c11ef430b0911451d73c732587c82996c72d20d",
-      "weex_mcp/compatibility.py": "3de044241ba1fb549589cf18f20824f758729439eaaf6fbb20a0c21f247a5d19",
+      "weex_mcp/compatibility.py": "3f5f8b49fa0a1888c9c1dce840f398b6c0686c93012a3e90e8e060830004f3ea",
       "weex_mcp/execution_authorization.py": "92e597bd4edee6ac2362dd60ee1c1692d3d384dcc473131c64b0e98155c4c253",
       "weex_mcp/http_app.py": "7fa57e17ca4489f43884ffeda022af69eb2dbe9d395e9b4e695b0df25c0a186d",
       "weex_mcp/invocation_context.py": "d54d9b106c632480233cb700d6370b2ae0ea82f123e4a182ce1ed8ae93aeecbf",
@@ -62,7 +62,7 @@
       "weex_mcp/trade_execution.py": "2d95f85d383904a1209a702d9d62ce77b74253534057c7c658219b035816eb34"
     },
     "versions": {
-      "package": "0.3.21",
+      "package": "0.1.0",
       "tool_contract": "2",
       "manifest": "2",
       "output": "1",
@@ -71,7 +71,7 @@
       "transport_meta": "1",
       "grant": "2"
     },
-    "boundary_contract_digest": "sha256:393fe37f8f4922e2be7961bae7b68811ebd693d55d9ba41e69f543cf41a4071f",
+    "boundary_contract_digest": "sha256:73194dd0b1892f6050ca073be009cfaab60b92da033cf08fc852a041320027a0",
     "direct_tools_digest": "sha256:3a1bb1e3e1e042dbe1c63195608a490c48b7958a8590b99fdd0df5a7b6160f7a",
     "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
     "inventory_digest": "sha256:f1a5ce38131aceac8492a364a8d5154e18188c63ebbc8ffe00fdb20bbebf7877",
@@ -88,8 +88,8 @@
         "tool_count": 31,
         "tool_set_digest": "sha256:5243852221e5444f54531937befec646116795794cf6875ba3166cddd5b424e6",
         "schema_digest": "sha256:98ce9589e75bef95006754175b3a702f3c8bc3d6dbf1b9f3b6c222ff3254ad05",
-        "manifest_digest": "sha256:901ebc19c9cf0ba7475296554590f81d250ad3d06f55f239d05309dd114b80d8",
-        "boundary_static_manifest_digest": "sha256:eb5816bffc42137f71b84e24f867e5364e4e3dc273d6ba0f9f2a96bb5495e8e9"
+        "manifest_digest": "sha256:e42ed1b1498cc7eb7367299062c1f18770248b8ca8410d3aed6811f53777c9a3",
+        "boundary_static_manifest_digest": "sha256:e1d7cbc75115f61059bf2d3023ed9f723147e0a7b07d0c6ddf9815743b1048df"
       },
       {
         "runtime_profile": "local_user",
@@ -97,8 +97,8 @@
         "tool_count": 45,
         "tool_set_digest": "sha256:246242baa02e371244c55fa3bb94747f2df3222d189796b29a1ec0280c4f2b59",
         "schema_digest": "sha256:9f9bebcb4da1ae212624628bc3fe0598fec5d1249727381093d72d038d4618ae",
-        "manifest_digest": "sha256:d4ded65b2748010f66d40958c5a47d66499ec4895c51e9acd62e9f8dc4dcf5ac",
-        "boundary_static_manifest_digest": "sha256:bfe314097de482c1bf1b7bcb8f69fb81d86f162b0e27a2c1af17722d0a050d65"
+        "manifest_digest": "sha256:42c80c4efdfcf83145b24abbaea2385610e4ccccc2c6d4c616f0138053b57de9",
+        "boundary_static_manifest_digest": "sha256:ffead70b88a66918989bf22bd805329a53c63702fcc1ca8a12288a15719c6b51"
       }
     ]
   },

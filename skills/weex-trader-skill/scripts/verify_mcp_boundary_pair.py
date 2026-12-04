@@ -227,7 +227,7 @@ def validate_artifact_pin_candidate(
         candidate.get("official_repository") != OFFICIAL_MCP_REPOSITORY
         or candidate.get("tool_contract_version") != versions.get("tool_contract")
         or candidate.get("manifest_version") != int(versions["manifest"])
-        or candidate.get("publication_status") != "unpublished"
+        or candidate.get("publication_status") not in ("unpublished", "published")
         or candidate.get("versions") != versions
         or candidate.get("boundary_contract_digest")
         != contract.get("boundary_contract_digest")

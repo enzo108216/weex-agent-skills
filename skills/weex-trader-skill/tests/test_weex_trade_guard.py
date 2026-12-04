@@ -140,13 +140,13 @@ def v2_manual_intent(
             "credential_fingerprint": "credential-fingerprint",
         },
         contract_versions={
-            "package": "0.3.21",
+            "package": "0.1.0",
             "tool_contract": "2",
             "prepare": "1",
             "intent": "2",
             "grant": "2",
             "boundary_contract_digest": (
-                "sha256:393fe37f8f4922e2be7961bae7b68811ebd693d55d9ba41e69f543cf41a4071f"
+                "sha256:73194dd0b1892f6050ca073be009cfaab60b92da033cf08fc852a041320027a0"
             ),
         },
         intent_id=intent_id,
@@ -890,7 +890,7 @@ class TradeGuardTests(unittest.TestCase):
         self.assertIn("近期交易频率偏高", instruction)
         self.assertIn("如果确认使用真实资金提交这笔订单，请回复：确认", instruction)
 
-    def test_unknown_intent_blocks_new_preview_before_risk_or_mcp_calls(self) -> None:
+    def test_unsupported_mcp_intent_blocks_new_preview_before_risk_or_mcp_calls(self) -> None:
         args = mock.Mock(
             profile="demo",
             market="futures",
@@ -918,16 +918,17 @@ class TradeGuardTests(unittest.TestCase):
                         "mcp_trade_confirmation_started_at": 2000,
                     }
                 )
+                path = intent_state.intent_path()
+                original = path.read_bytes()
                 with mock.patch.object(trade_guard, "TradeDataAggregator") as aggregator_mock:
-                    with self.assertRaisesRegex(
-                        trade_guard.AggregationInputError,
-                        "unresolved",
-                    ):
+                    with self.assertRaisesRegex(trade_guard.AggregationInputError, "manual review"):
                         trade_guard.cmd_preview_order(args, now_ms=700000)
-                remaining = intent_state.load_manual_intent(now_ms=700000)
+                with self.assertRaises(intent_state.IntentStateError) as failed:
+                    intent_state.load_manual_intent(now_ms=700000)
+                self.assertEqual(failed.exception.code, "intent_contract_unsupported")
+                self.assertEqual(path.read_bytes(), original)
 
         aggregator_mock.assert_not_called()
-        self.assertEqual(remaining["state"], "REVIEW_REQUIRED")
 
     def test_confirm_order_parser_accepts_language_for_environment_prefix(self) -> None:
         args = trade_guard.build_parser().parse_args(
@@ -1516,67 +1517,34 @@ class TradeGuardTests(unittest.TestCase):
             intent_id="intent-v2"
         )
 
-    def test_legacy_confirmation_and_reconcile_distinguish_unclaimed_and_started_intents(self) -> None:
-        for started, expected_status in (
-            (False, "LEGACY_INVALIDATED"),
-            (True, "MANUAL_REVIEW_REQUIRED"),
-        ):
-            with self.subTest(started=started):
-                with tempfile.TemporaryDirectory() as tempdir:
-                    with mock.patch.dict(
-                        os.environ,
-                        {"WEEX_TRADER_SKILL_HOME": tempdir},
-                        clear=False,
+    def test_old_mcp_intent_refuses_confirmation_and_reconciliation_without_rewriting(self) -> None:
+        for started in (False, True):
+            with self.subTest(started=started), tempfile.TemporaryDirectory() as tempdir:
+                with mock.patch.dict(os.environ, {"WEEX_TRADER_SKILL_HOME": tempdir}, clear=False):
+                    intent_id = f"legacy-{started}"
+                    raw = {"intent_id": intent_id, "risk_signature": "legacy"}
+                    if started:
+                        raw["mcp_trade_confirmation_started_at"] = 100
+                    write_raw_legacy_intent(raw)
+                    path = intent_state.intent_path()
+                    original = path.read_bytes()
+                    with (
+                        mock.patch.object(trade_guard, "_build_contract_client") as contract_client,
+                        mock.patch.object(trade_guard, "_build_spot_client") as spot_client,
                     ):
-                        raw = {
-                            "intent_id": f"legacy-{started}",
-                            "risk_signature": "legacy",
-                        }
-                        if started:
-                            raw["mcp_trade_confirmation_started_at"] = 100
-                        write_raw_legacy_intent(raw)
-                        migrated = intent_state.load_manual_intent(now_ms=200)
-                        args = mock.Mock(
-                            intent_id=migrated["intent_id"],
-                            language="en",
-                            pretty=False,
-                        )
-                        stream = io.StringIO()
-                        confirm_args = trade_guard.build_parser().parse_args([
-                            "confirm-order", "--intent-id", migrated["intent_id"],
-                            "--risk-signature", "legacy", "--confirm-live",
-                        ])
-                        with (
-                            mock.patch.object(
-                                trade_guard,
-                                "_build_contract_client",
-                            ) as contract_client,
-                            mock.patch.object(
-                                trade_guard,
-                                "_build_spot_client",
-                            ) as spot_client,
-                            mock.patch.object(sys, "stdout", stream),
+                        for command in (
+                            ["confirm-order", "--intent-id", intent_id, "--risk-signature", "legacy", "--confirm-live"],
+                            ["reconcile-intent", "--intent-id", intent_id],
                         ):
-                            confirm_exit = trade_guard.cmd_confirm_order(confirm_args, now_ms=300)
-                            confirm_payload = json.loads(stream.getvalue())
-                            stream.seek(0)
-                            stream.truncate(0)
-                            exit_code = trade_guard.cmd_reconcile_intent(
-                                args,
-                                now_ms=300,
-                            )
-                self.assertEqual(confirm_exit, 1)
-                self.assertEqual(confirm_payload["review_required"], started)
-                if not started:
-                    self.assertEqual(confirm_payload["status"], "LEGACY_INVALIDATED")
-                    self.assertEqual(confirm_payload["next_action"], "CREATE_NEW_PREVIEW")
-                self.assertEqual(exit_code, 1)
-                self.assertEqual(
-                    json.loads(stream.getvalue())["status"],
-                    expected_status,
-                )
-                contract_client.assert_not_called()
-                spot_client.assert_not_called()
+                            stream = io.StringIO()
+                            with mock.patch.object(sys, "stdout", stream):
+                                self.assertEqual(trade_guard.main(command), 1)
+                            payload = json.loads(stream.getvalue())
+                            self.assertFalse(payload["ok"])
+                            self.assertIn("manual review", payload["error"])
+                            self.assertEqual(path.read_bytes(), original)
+                    contract_client.assert_not_called()
+                    spot_client.assert_not_called()
 
     def test_account_scan_command_returns_analysis_output(self) -> None:
         args = mock.Mock(profile="demo", market="futures", trading_mode="live", symbol="BTCUSDT", language="zh", pretty=True)

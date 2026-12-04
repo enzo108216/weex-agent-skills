@@ -86,22 +86,6 @@ _UPSTREAM_PERMISSIONS = frozenset({"spotTrading", "futuresTrading", "accountDeta
 _ACCOUNT_BINDING_DOMAIN = b"weex-trader-local-mcp-account-binding-v1\0"
 _CREDENTIAL_BINDING_DOMAIN = b"weex-trader-local-mcp-credential-binding-v1\0"
 _CREDENTIAL_FINGERPRINT_DOMAIN = b"weex-trader-local-mcp-credential-v2\0"
-_PREVIOUS_RECONCILIATION_BOUNDARY_DIGESTS = (
-    "sha256:50ab356f9111213320c8f0dd140c2a494bc0611d88c39dff390bdec8d61e8c58",
-    "sha256:3c84f0c2017dc6f6b2a42b235463489fe10ca07a808330ea1d6c25b832214c09",
-    "sha256:f257b07c480e0306ae6038edd10f59cd9198d36dc691f0e8b70b4d525db24cc8",
-    "sha256:4c84e71807ca11f2b2d899be57d4ace8b49bf6ae9f6634f17bd9b23c21b06c32",
-    "sha256:6e09f652bf7d640b66b5c747133f1050abc2b632fc1dc901d4b2bb339b9d5f77",
-    "sha256:4c7c053d1a69eed703cdcc6d8557e697c9ab28ea40c06ac46088c5854a918ba7",
-    "sha256:f2a767da4decb98f99766c55302ea2b6f35fe1c65efd170fc044d8006c9b0038",
-    "sha256:1c17878863b52b5485486af96a6d15f47e10e93d1ffdfab7941598833412ca5d",
-    "sha256:0a3c33d12f3c793fa80a042168a3f991e442b1f9f664a3efcb1a5e0da0ce9deb",
-    "sha256:15a8e64916a3227b32c431afae9b6b9de55ca350cf2291c6722f33694b828e38",
-    "sha256:a6762cafe7b9338b658252e6048582c2be8fca0bc1b5c730223ff807868be9b9",
-    "sha256:a08c5997ab1ef4698ad1bd37ff89378fedf340600dde668d0f9fc5fc256b7b10",
-    "sha256:23c0fa218f2dcb3024b3067f8456d17e3f968ca63a7d9409e7b5a36ed9b0fc53",
-    "sha256:fb84785970590dfd5d0f2bb5dc99dbf8f2de5f14a72afd94abd84d4a5b2ee347",
-)
 
 
 class McpGatewayError(RuntimeError):
@@ -515,7 +499,7 @@ def _select_verified_candidate(
         or versions.get("manifest") != "2"
         or not isinstance(candidate.get("source_commit"), str)
         or _COMMIT_PATTERN.fullmatch(candidate["source_commit"]) is None
-        or candidate.get("publication_status") != "unpublished"
+        or candidate.get("publication_status") not in ("unpublished", "published")
     ):
         raise McpGatewayError("mcp_mapping_invalid", "The verified WEEX MCP candidate contract is invalid.")
     distributions = candidate.get("distribution_sha256")
@@ -1333,7 +1317,6 @@ class LocalMcpGateway:
         self._binding_key_status_loader = binding_key_status_loader or _default_binding_key_status_loader
         self._binding_key_fingerprint: str | None = None
         self._secret_provider: Any = _PublicOnlySecretProvider(runtime)
-        self._previous_reconciliation_providers: dict[str, VaultSecretProvider] = {}
         self._account_binding_id: str | None = None
         self._credential_binding_id: str | None = None
         if profile_id is not None:
@@ -1363,17 +1346,6 @@ class LocalMcpGateway:
                 credential_loader=active_credential_loader,
                 runtime=runtime,
             )
-            for boundary_digest in _PREVIOUS_RECONCILIATION_BOUNDARY_DIGESTS:
-                if boundary_digest == candidate["boundary_contract_digest"]:
-                    continue
-                self._previous_reconciliation_providers[boundary_digest] = VaultSecretProvider(
-                    profile_id=profile_id,
-                    account_binding_id=self._account_binding_id,
-                    binding_id=self._credential_binding_id,
-                    fingerprint_key=_safe_hmac(binding_bytes, _CREDENTIAL_FINGERPRINT_DOMAIN, boundary_digest),
-                    credential_loader=active_credential_loader,
-                    runtime=runtime,
-                )
         self._service_settings = {
             "spot_base_url": effective_spot_base_url,
             "futures_base_url": effective_futures_base_url,
@@ -1539,17 +1511,11 @@ class LocalMcpGateway:
         *,
         execution_grant: Any,
         request_id: str,
-        previous_reconciliation: str | None = None,
         credential_valid_until: int | None = None,
     ) -> Any:
-        provider = (
-            self._previous_reconciliation_providers.get(previous_reconciliation)
-            if previous_reconciliation is not None else self._secret_provider
-        )
+        provider = self._secret_provider
         if self.profile_id is None or not isinstance(provider, VaultSecretProvider):
             raise McpGatewayError("profile_required", "A saved profile is required for private MCP tools.")
-        if previous_reconciliation is not None and execution_grant is not None:
-            raise McpGatewayError("invalid_arguments", "Previous mutation reconciliation cannot use an execution grant.")
         try:
             profile = self._profile_loader(self.profile_id)
         except Exception as exc:
@@ -1567,11 +1533,6 @@ class LocalMcpGateway:
         route_fingerprint = _canonical_digest(
             {"spot": self.effective_spot_base_url, "futures": self.effective_futures_base_url}
         )
-        host_capabilities = self._host_capabilities
-        upstream_evidence = dict(self._upstream_evidence)
-        if previous_reconciliation is not None:
-            host_capabilities = frozenset(value for value in host_capabilities if value.startswith("account."))
-            upstream_evidence = {key: value for key, value in upstream_evidence.items() if key == "accountDetails"}
         return self._runtime.AuthenticatedInvocationContext(
             principal=self._runtime.VerifiedPrincipal(
                 principal_id=self.profile_id,
@@ -1589,8 +1550,8 @@ class LocalMcpGateway:
             credential_binding=self._runtime.CredentialBinding(
                 binding_id=self._credential_binding_id,
                 credential_fingerprint=fingerprint,
-                host_policy_capabilities=host_capabilities,
-                upstream_permission_evidence=upstream_evidence,
+                host_policy_capabilities=self._host_capabilities,
+                upstream_permission_evidence=dict(self._upstream_evidence),
                 valid_until=execution_grant.expires_at if execution_grant is not None else credential_valid_until,
             ),
             execution_grant=execution_grant,
@@ -1966,11 +1927,7 @@ class LocalMcpGateway:
             or now_ms < 0
         ):
             raise McpGatewayError("invalid_arguments", "A saved prepared mutation and reconciliation time are required.")
-        if boundary_contract_digest in (None, self._expected_candidate["boundary_contract_digest"]):
-            previous_reconciliation = None
-        elif boundary_contract_digest in _PREVIOUS_RECONCILIATION_BOUNDARY_DIGESTS:
-            previous_reconciliation = boundary_contract_digest
-        else:
+        if boundary_contract_digest not in (None, self._expected_candidate["boundary_contract_digest"]):
             raise McpGatewayError("invalid_arguments", "The saved mutation contract does not support reconciliation.")
         tool_name = prepared_mutation["tool_name"]
         tool = self._fresh_preflight().get(tool_name)
@@ -1980,9 +1937,8 @@ class LocalMcpGateway:
         context = self._context(
             execution_grant=None,
             request_id=self._next_id("reconcile"),
-            previous_reconciliation=previous_reconciliation,
         )
-        if (previous_reconciliation is not None or tool_name != "trade_place_order") and (
+        if tool_name != "trade_place_order" and (
             prepared_mutation.get("route_fingerprint") != context.account_binding.route_fingerprint
             or prepared_mutation.get("credential_fingerprint") != context.credential_binding.credential_fingerprint
         ):
@@ -1990,14 +1946,7 @@ class LocalMcpGateway:
                 "reconciliation_binding_mismatch", "The saved mutation no longer matches the current profile binding.",
             )
         try:
-            service = self._service
-            if previous_reconciliation is not None:
-                # Bind the historical fingerprint only to a service without any write authority.
-                service = self._runtime.build_local_user_service(
-                    settings=self._runtime.Settings(trade_enabled=False, **self._service_settings),
-                    secret_provider=self._previous_reconciliation_providers[previous_reconciliation],
-                )
-            reconciled = service.reconcile_mutation(
+            reconciled = self._service.reconcile_mutation(
                 prepared_mutation=dict(prepared_mutation),
                 invocation_context=context,
                 now_ms=now_ms,
@@ -2039,21 +1988,15 @@ class LocalMcpGateway:
                 projected["archive_evidence"] = evidence
         return projected
 
-    def _account_reconciliation_context(
-        self, *, binding: Mapping[str, str], context: Any, request_id: str,
-    ) -> tuple[Any, str | None]:
+    @staticmethod
+    def _require_account_reconciliation_binding(*, binding: Mapping[str, str], context: Any) -> None:
         if (
             isinstance(binding, Mapping)
             and set(binding) == {"route_fingerprint", "credential_fingerprint"}
             and binding["route_fingerprint"] == context.account_binding.route_fingerprint
+            and binding["credential_fingerprint"] == context.credential_binding.credential_fingerprint
         ):
-            expected = binding["credential_fingerprint"]
-            if expected == context.credential_binding.credential_fingerprint:
-                return context, None
-            for digest in self._previous_reconciliation_providers:
-                previous = self._context(execution_grant=None, request_id=request_id, previous_reconciliation=digest)
-                if expected == previous.credential_binding.credential_fingerprint:
-                    return previous, digest
+            return
         raise McpGatewayError(
             "reconciliation_binding_mismatch", "The saved order no longer matches the current account binding.",
         )
@@ -2089,11 +2032,8 @@ class LocalMcpGateway:
         self._require_official_demo_operation(name, arguments, prove_route=True)
         call_id = self._next_id("call")
         context = self._context(execution_grant=execution_grant, request_id=call_id) if module != "market" else None
-        previous_reconciliation = None
         if reconciliation_binding is not None:
-            context, previous_reconciliation = self._account_reconciliation_context(
-                binding=reconciliation_binding, context=context, request_id=call_id,
-            )
+            self._require_account_reconciliation_binding(binding=reconciliation_binding, context=context)
         pinned_account = getattr(self, "_bound_read_account", None)
         if module in {"account", "partner"} and pinned_account is not None and pinned_account != local_account_binding_digest(
             profile_id=context.account_binding.profile_id,
@@ -2102,13 +2042,7 @@ class LocalMcpGateway:
         ):
             raise McpGatewayError("reconciliation_binding_mismatch", "The pinned account changed before the private read.")
         try:
-            service = self._service
-            if previous_reconciliation is not None:
-                service = self._runtime.build_local_user_service(
-                    settings=self._runtime.Settings(trade_enabled=False, **self._service_settings),
-                    secret_provider=self._previous_reconciliation_providers[previous_reconciliation],
-                )
-            response = service.handle_jsonrpc(
+            response = self._service.handle_jsonrpc(
                 {
                     "jsonrpc": "2.0",
                     "id": call_id,

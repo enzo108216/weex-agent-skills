@@ -44,72 +44,17 @@ _REVIEW_REQUIRED_OUTCOME_DIGEST = (
     "sha256:4bde4a17c691eb4462fbc26b6d4e2fa0af1d897055b356df4a287b2c822d7f2c"
 )
 _INTENT_CONTRACT_VERSIONS = {
-    "package": "0.3.21",
+    "package": "0.1.0",
     "tool_contract": "2",
     "prepare": "1",
     "intent": "2",
     "grant": "2",
     "boundary_contract_digest": (
-        "sha256:393fe37f8f4922e2be7961bae7b68811ebd693d55d9ba41e69f543cf41a4071f"
+        "sha256:73194dd0b1892f6050ca073be009cfaab60b92da033cf08fc852a041320027a0"
     ),
 }
-_PREVIOUS_INTENT_CONTRACT_VERSIONS = (
-    {
-        "package": "0.3.20", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
-        "boundary_contract_digest": "sha256:50ab356f9111213320c8f0dd140c2a494bc0611d88c39dff390bdec8d61e8c58",
-    },
-    {
-        "package": "0.3.19", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
-        "boundary_contract_digest": "sha256:3c84f0c2017dc6f6b2a42b235463489fe10ca07a808330ea1d6c25b832214c09",
-    },
-    {
-        "package": "0.3.17", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
-        "boundary_contract_digest": "sha256:f257b07c480e0306ae6038edd10f59cd9198d36dc691f0e8b70b4d525db24cc8",
-    },
-    {
-        "package": "0.3.15", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
-        "boundary_contract_digest": "sha256:4c84e71807ca11f2b2d899be57d4ace8b49bf6ae9f6634f17bd9b23c21b06c32",
-    },
-    {
-        "package": "0.3.14", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
-        "boundary_contract_digest": "sha256:6e09f652bf7d640b66b5c747133f1050abc2b632fc1dc901d4b2bb339b9d5f77",
-    },
-    {
-        "package": "0.3.13", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
-        "boundary_contract_digest": "sha256:fb84785970590dfd5d0f2bb5dc99dbf8f2de5f14a72afd94abd84d4a5b2ee347",
-    },
-    {
-        "package": "0.3.12", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
-        "boundary_contract_digest": "sha256:4c7c053d1a69eed703cdcc6d8557e697c9ab28ea40c06ac46088c5854a918ba7",
-    },
-    {
-        "package": "0.3.11", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
-        "boundary_contract_digest": "sha256:f2a767da4decb98f99766c55302ea2b6f35fe1c65efd170fc044d8006c9b0038",
-    },
-    {
-        "package": "0.3.8", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
-        "boundary_contract_digest": "sha256:1c17878863b52b5485486af96a6d15f47e10e93d1ffdfab7941598833412ca5d",
-    },
-    {
-        "package": "0.3.6", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
-        "boundary_contract_digest": "sha256:0a3c33d12f3c793fa80a042168a3f991e442b1f9f664a3efcb1a5e0da0ce9deb",
-    },
-    {
-        "package": "0.3.4", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
-        "boundary_contract_digest": "sha256:15a8e64916a3227b32c431afae9b6b9de55ca350cf2291c6722f33694b828e38",
-    },
-    {
-        "package": "0.3.1", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
-        "boundary_contract_digest": "sha256:a6762cafe7b9338b658252e6048582c2be8fca0bc1b5c730223ff807868be9b9",
-    },
-    {
-        "package": "0.3.2", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
-        "boundary_contract_digest": "sha256:a08c5997ab1ef4698ad1bd37ff89378fedf340600dde668d0f9fc5fc256b7b10",
-    },
-    {
-        "package": "0.3.3", "tool_contract": "2", "prepare": "1", "intent": "2", "grant": "2",
-        "boundary_contract_digest": "sha256:23c0fa218f2dcb3024b3067f8456d17e3f968ca63a7d9409e7b5a36ed9b0fc53",
-    },
+_UNSUPPORTED_MCP_CONTRACT = (
+    "Manual mutation records do not match the current MCP contract. Preserve the files for manual review."
 )
 _DIRECT_TOOLS = frozenset(
     {
@@ -458,6 +403,7 @@ def _is_original_order_intent(raw: Mapping[str, Any]) -> bool:
     version = raw.get("intent_version")
     return (
         (version is None or (type(version) is int and version == 1))
+        and "contract_versions" not in raw
         and raw.get("intent_type") in ("order", "tp_sl_order")
         and raw.get("market") in ("spot", "futures")
         and all(isinstance(raw.get(key), str) and raw[key] for key in ("intent_id", "profile_name", "risk_signature"))
@@ -629,11 +575,7 @@ def _validate_legacy_envelope(value: Any) -> dict[str, Any]:
     return value
 
 
-def _validate_manual_intent(
-    value: Any,
-    *,
-    allow_previous_candidate: bool = False,
-) -> dict[str, Any]:
+def _validate_manual_intent(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict) or value.get("intent_version") != 2:
         raise IntentStateError(
             "intent_state_corrupt",
@@ -652,17 +594,14 @@ def _validate_manual_intent(
     reconciliation = _validate_reconciliation(value.get("reconciliation"))
     legacy = value.get("legacy")
     if legacy is not None:
-        if set(value) != _SPARSE_INTENT_KEYS:
+        if set(value) - {"contract_versions"} != _SPARSE_INTENT_KEYS:
             raise IntentStateError(
                 "intent_state_corrupt",
                 "Legacy migration must use the sparse intent envelope.",
             )
         _validate_legacy_envelope(legacy)
-        if state not in _TERMINAL_STATES | {"REVIEW_REQUIRED"}:
-            raise IntentStateError(
-                "intent_state_corrupt",
-                "Legacy migration state is invalid.",
-            )
+        if state != "LEGACY_INVALIDATED" or value.get("contract_versions") != _INTENT_CONTRACT_VERSIONS:
+            raise IntentStateError("intent_contract_unsupported", _UNSUPPORTED_MCP_CONTRACT)
         if legacy["migration"] != state:
             raise IntentStateError(
                 "intent_state_corrupt",
@@ -673,15 +612,7 @@ def _validate_manual_intent(
                 "intent_state_corrupt",
                 "Legacy migration must not fabricate reconciliation templates.",
             )
-        if (
-            state in _TERMINAL_STATES
-            and reconciliation["status"] != "NOT_REQUIRED"
-        ) or (
-            state == "REVIEW_REQUIRED"
-            and reconciliation["status"]
-            not in _RESOLVED_RECONCILIATION
-            | {"MANUAL_REVIEW_REQUIRED"}
-        ):
+        if reconciliation["status"] != "NOT_REQUIRED":
             raise IntentStateError(
                 "intent_state_corrupt",
                 "Legacy migration reconciliation state is invalid.",
@@ -823,13 +754,8 @@ def _validate_manual_intent(
             "intent_state_corrupt",
             "Manual mutation profile binding is invalid.",
         )
-    if versions != _INTENT_CONTRACT_VERSIONS and not (
-        allow_previous_candidate and versions in _PREVIOUS_INTENT_CONTRACT_VERSIONS
-    ):
-        raise IntentStateError(
-            "intent_state_corrupt",
-            "Manual mutation contract versions are invalid.",
-        )
+    if versions != _INTENT_CONTRACT_VERSIONS:
+        raise IntentStateError("intent_contract_unsupported", _UNSUPPORTED_MCP_CONTRACT)
     if value.get("request_identity") != _request_identity_from_template(
         prepared["reconciliation_template"]
     ) or reconciliation.get("template") != prepared["reconciliation_template"]:
@@ -1073,52 +999,10 @@ def _sparse_migration(
             "migrated_at": migrated_at,
         },
     }
-    return deepcopy(_validate_manual_intent(payload))
-
-
-def _migrate_legacy_locked(
-    raw: Mapping[str, Any],
-    *,
-    now_ms: int,
-) -> dict[str, Any]:
-    marker_started = raw.get("mcp_trade_confirmation_started_at") is not None
-    source_state = _legacy_source_state(raw)
-    state_text = str(source_state or "").strip().upper()
-    if state_text == "ACCEPTED":
-        migration = "ACCEPTED"
-        started = True
-    elif state_text in {"REJECTED", "DEFINITIVE_REJECTION"}:
-        migration = "DEFINITIVE_REJECTION"
-        started = True
-    elif state_text in {"NOT_SENT", "NOT_SENT_TERMINAL"}:
-        migration = "NOT_SENT_TERMINAL"
-        started = True
-    elif marker_started or state_text not in {
-        "",
-        "PENDING",
-        "PREVIEWED",
-        "UNCLAIMED",
-    }:
-        migration = "REVIEW_REQUIRED"
-        started = True
-    else:
-        migration = "LEGACY_INVALIDATED"
-        started = False
-    migrated = _sparse_migration(
-        raw,
-        migration=migration,
-        migrated_at=now_ms,
-        source_started=started,
-    )
-    if migration in _TERMINAL_STATES:
-        _append_terminal_audit_locked(migrated, archived_at=now_ms)
-        try:
-            _atomic_write_json(intent_path(), migrated)
-        except OSError:
-            pass
-    else:
-        _atomic_write_json(intent_path(), migrated)
-    return migrated
+    if migration == "LEGACY_INVALIDATED":
+        payload["contract_versions"] = source["contract_versions"]
+        _validate_manual_intent(payload)
+    return payload
 
 
 def _validate_audit_record(value: Any) -> dict[str, Any]:
@@ -1132,9 +1016,7 @@ def _validate_audit_record(value: Any) -> dict[str, Any]:
         )
     body = dict(value)
     stored_digest = body.pop("record_digest")
-    intent = _validate_manual_intent(
-        value.get("intent"), allow_previous_candidate=True,
-    )
+    intent = _validate_manual_intent(value.get("intent"))
     reconciliation_status = intent["reconciliation"]["status"]
     if value.get("audit_version") in (2, 3):
         archive = value["manual_archive"]
@@ -1236,9 +1118,7 @@ def _append_terminal_audit_locked(
     archived_at: int,
     manual_archive: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    validated = deepcopy(
-        _validate_manual_intent(dict(intent), allow_previous_candidate=True)
-    )
+    validated = deepcopy(_validate_manual_intent(dict(intent)))
     if _contains_forbidden_secret(validated):
         raise IntentStateError(
             "intent_audit_unavailable",
@@ -1321,6 +1201,7 @@ def _effective_manual_intent_locked(
 ) -> dict[str, Any] | None:
     raw = _strict_load_json(intent_path(), allow_legacy_mode=True)
     if raw is None:
+        _load_terminal_audit_records_locked()
         return None
     if raw.get("intent_version") != 2:
         if _is_original_order_intent(raw):
@@ -1329,39 +1210,11 @@ def _effective_manual_intent_locked(
             return _sparse_migration(
                 raw, migration="REVIEW_REQUIRED", migrated_at=now_ms, source_started=True,
             )
-        source_digest = _canonical_digest(raw)
-        for record in reversed(_load_terminal_audit_records_locked()):
-            legacy = record["intent"].get("legacy")
-            if (
-                isinstance(legacy, dict)
-                and legacy.get("source_record_digest") == source_digest
-            ):
-                return deepcopy(record["intent"])
-        current = _migrate_legacy_locked(raw, now_ms=now_ms)
-    else:
-        current = deepcopy(_validate_manual_intent(raw, allow_previous_candidate=True))
-    if current.get("legacy") is not None and current["state"] == "REVIEW_REQUIRED":
-        return current
+        raise IntentStateError("intent_contract_unsupported", _UNSUPPORTED_MCP_CONTRACT)
+    current = deepcopy(_validate_manual_intent(raw))
     overlay = _latest_audit_intent_locked(str(current["intent_id"]))
     if overlay is not None:
         return overlay
-    versions = current.get("contract_versions")
-    if versions != _INTENT_CONTRACT_VERSIONS and versions in _PREVIOUS_INTENT_CONTRACT_VERSIONS:
-        if current["state"] == "UNCLAIMED":
-            return _invalidate_unclaimed_locked(current, now_ms=now_ms)
-        if current["state"] == "CONFIRMED":
-            # The previous grant was never claimed, so its write cannot have started.
-            terminal = _terminalized_intent(
-                current,
-                terminal_state="NOT_SENT_TERMINAL",
-                outcome_digest=NOT_SENT_TERMINAL_OUTCOME_DIGEST,
-            )
-            _append_terminal_audit_locked(terminal, archived_at=now_ms)
-            try:
-                _atomic_write_json(intent_path(), terminal)
-            except OSError:
-                pass
-            return terminal
     return current
 
 
@@ -1594,7 +1447,7 @@ def discard_manual_preview(
         raw = _strict_load_json(intent_path())
         if raw is None or raw.get("intent_version") != 2:
             raise IntentStateError("intent_missing", "An unclaimed manual preview with that binding was not found.")
-        current = _validate_manual_intent(raw, allow_previous_candidate=True)
+        current = _validate_manual_intent(raw)
         if (
             current["state"] != "UNCLAIMED"
             or current.get("grant") is not None
@@ -1938,7 +1791,7 @@ def _terminalized_intent(
     result["reconciliation"]["result"] = None
     result["reconciliation"]["observed_at"] = None
     result["reconciliation"]["evidence_digest"] = None
-    return deepcopy(_validate_manual_intent(result, allow_previous_candidate=True))
+    return deepcopy(_validate_manual_intent(result))
 
 
 class FileManualIntentStore:
@@ -2326,6 +2179,8 @@ def _record_reconciliation_result(
                 "reconciliation_conflict",
                 "Manual mutation intent is not awaiting reconciliation.",
             )
+        if current.get("legacy") is not None:
+            raise IntentStateError("intent_contract_unsupported", _UNSUPPORTED_MCP_CONTRACT)
         current_status = current["reconciliation"]["status"]
         if current_status in _RESOLVED_RECONCILIATION:
             if (
@@ -2348,7 +2203,7 @@ def _record_reconciliation_result(
                 "evidence_digest": evidence_digest,
             }
         )
-        _validate_manual_intent(updated, allow_previous_candidate=True)
+        _validate_manual_intent(updated)
         if status in _RESOLVED_RECONCILIATION:
             _append_terminal_audit_locked(updated, archived_at=observed_at)
             try:

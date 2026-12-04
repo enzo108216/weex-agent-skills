@@ -2203,6 +2203,8 @@ def _ensure_no_unresolved_mcp_trade(*, now_ms: int | None = None) -> None:
     try:
         ensure_manual_intent_slot_available(now_ms=now_ms)
     except IntentStateError as exc:
+        if exc.code == "intent_contract_unsupported":
+            raise AggregationInputError(str(exc)) from exc
         raise AggregationInputError(
             "An unresolved MCP Trade intent still owns the manual slot; reconcile it before creating another preview."
         ) from exc

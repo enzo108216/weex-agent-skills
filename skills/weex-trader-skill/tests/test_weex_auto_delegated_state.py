@@ -228,8 +228,8 @@ class DurableAutoGrantTests(unittest.TestCase):
         from weex_mcp_gateway import _require_runtime_package
 
         if importlib.util.find_spec("weex_mcp") is None:
-            self.skipTest("fixed MCP 0.3.21 runtime is required")
-        _require_runtime_package("0.3.21")
+            self.skipTest("fixed MCP 0.1.0 runtime is required")
+        _require_runtime_package("0.1.0")
         from weex_mcp import execution_authorization, trade_execution
 
         self.authorization_model = execution_authorization
@@ -482,7 +482,7 @@ class DurableAutoGrantTests(unittest.TestCase):
                     callback(**fields, rejection_proof=proof)
                     restored = AutoTradeState(state.db_path)
                     restored.finalize_proven_rejection(**fields, rejection_proof=proof)
-                self.assertEqual(loader.call_args.kwargs, {"expected_version": "0.3.21"})
+                self.assertEqual(loader.call_args.kwargs, {"expected_version": "0.1.0"})
 
             restored = AutoTradeState(state.db_path)
             restored.recover_interrupted_grants()

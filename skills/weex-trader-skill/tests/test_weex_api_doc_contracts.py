@@ -351,7 +351,7 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(payload["mapping_version"], "trader-mcp-capability-v2")
 
         candidate = payload["verified_mcp_candidate"]
-        source_commit = "fc07f2a3714e07208bdfe574bdd7fb7d1eca3f75"
+        source_commit = "3f6591ed006483805534de0234e4577f7d0bad52"
         self.assertEqual(
             {
                 key: candidate[key]
@@ -366,7 +366,7 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
             },
             {
                 "official_repository": "https://github.com/weex-labs/weex-mcp",
-                "package_version": "0.3.21",
+                "package_version": "0.1.0",
                 "tool_contract_version": "2",
                 "manifest_version": 2,
                 "source_commit": source_commit,
@@ -377,8 +377,8 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(
             candidate["distribution_sha256"],
             {
-                "wheel": "b3d61fa594b0a578d6955eb031262d8e28a6d08324be2922bbd902b43e0a3889",
-                "sdist": "1c6fb27e45cbff06cb80e08548f934641f96660752d52e6762b7a4ce63f82edb",
+                "wheel": "efcf4991ac0fc594f493d13d8c502932bd7178eb0cd2026985b508f5f0453e72",
+                "sdist": "27098df19e9cb561d23c240e5b8f9089e006ec721a1b953834f092e32a5f4ddc",
             },
         )
         for digest in candidate["distribution_sha256"].values():
@@ -387,7 +387,7 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(
             candidate["versions"],
             {
-                "package": "0.3.21",
+                "package": "0.1.0",
                 "tool_contract": "2",
                 "manifest": "2",
                 "output": "1",
@@ -409,7 +409,7 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
                 )
             },
             {
-                "boundary_contract_digest": "sha256:393fe37f8f4922e2be7961bae7b68811ebd693d55d9ba41e69f543cf41a4071f",
+                "boundary_contract_digest": "sha256:73194dd0b1892f6050ca073be009cfaab60b92da033cf08fc852a041320027a0",
                 "direct_tools_digest": "sha256:3a1bb1e3e1e042dbe1c63195608a490c48b7958a8590b99fdd0df5a7b6160f7a",
                 "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
                 "inventory_digest": "sha256:f1a5ce38131aceac8492a364a8d5154e18188c63ebbc8ffe00fdb20bbebf7877",
@@ -430,15 +430,15 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
                 "tool_count": 31,
                 "tool_set_digest": "sha256:5243852221e5444f54531937befec646116795794cf6875ba3166cddd5b424e6",
                 "schema_digest": "sha256:98ce9589e75bef95006754175b3a702f3c8bc3d6dbf1b9f3b6c222ff3254ad05",
-                "manifest_digest": "sha256:901ebc19c9cf0ba7475296554590f81d250ad3d06f55f239d05309dd114b80d8",
-                "boundary_static_manifest_digest": "sha256:eb5816bffc42137f71b84e24f867e5364e4e3dc273d6ba0f9f2a96bb5495e8e9",
+                "manifest_digest": "sha256:e42ed1b1498cc7eb7367299062c1f18770248b8ca8410d3aed6811f53777c9a3",
+                "boundary_static_manifest_digest": "sha256:e1d7cbc75115f61059bf2d3023ed9f723147e0a7b07d0c6ddf9815743b1048df",
             },
             ("local_user", True): {
                 "tool_count": 45,
                 "tool_set_digest": "sha256:246242baa02e371244c55fa3bb94747f2df3222d189796b29a1ec0280c4f2b59",
                 "schema_digest": "sha256:9f9bebcb4da1ae212624628bc3fe0598fec5d1249727381093d72d038d4618ae",
-                "manifest_digest": "sha256:d4ded65b2748010f66d40958c5a47d66499ec4895c51e9acd62e9f8dc4dcf5ac",
-                "boundary_static_manifest_digest": "sha256:bfe314097de482c1bf1b7bcb8f69fb81d86f162b0e27a2c1af17722d0a050d65",
+                "manifest_digest": "sha256:42c80c4efdfcf83145b24abbaea2385610e4ccccc2c6d4c616f0138053b57de9",
+                "boundary_static_manifest_digest": "sha256:ffead70b88a66918989bf22bd805329a53c63702fcc1ca8a12288a15719c6b51",
             },
         }
         profiles = candidate["compatibility_profiles"]

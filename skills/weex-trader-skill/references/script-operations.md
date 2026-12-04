@@ -236,7 +236,7 @@ python3 scripts/weex_contract_api.py call --endpoint market.get_server_time --dr
 
 For a source-only installation, run `python3 -m pip install --require-hashes -r requirements.lock` from the Trader Skill directory, then install the supplied wheel with `python3 scripts/weex_runtime_setup.py --mcp-wheel /absolute/path/to/weex_mcp-WHEEL.whl --pretty`. Rerun full setup or the offline check above to verify the installed pair. Full setup returns an error if the pinned MCP package or contract is missing or mismatched. On Windows use the same `py -3` or virtual-environment interpreter throughout. The MCP install uses only the local wheel, checks the pinned SHA-256, and replaces any existing MCP package in that interpreter. Locked Python dependencies still need an index or a local wheelhouse; for an offline wheelhouse set `PIP_NO_INDEX=1` and `PIP_FIND_LINKS` to its path. Before importing MCP, Trader verifies the installed files against the hashes derived from the wheel.
 
-If the update changes the pinned MCP version, start new previews for unsubmitted orders. Create and confirm replacement monitor tasks, and reauthorize automated strategies before relying on them with the new pin; their old account bindings are not reused for execution. Use read-only reconciliation for any submission with an unknown outcome.
+This release supports only the pinned MCP 0.1.0 artifact and its boundary contract. Trader does not migrate or reconcile manual intents or intent journals from another package or boundary, even if the old artifact also reported 0.1.0. Keep the files unchanged and stop the old processes. Review any potentially sent action with the original exchange account before setting the old files aside as private evidence. Start new previews, confirm replacement monitor tasks, and reauthorize automated strategies under the current binding.
 
 Trader selects its pinned Local User runtime independently of MCP `serve`.
 `WEEX_MCP_PROFILE=broker_server` does not enable Broker OAuth in Trader or its
@@ -296,11 +296,10 @@ authorization that has no credential binding, request and confirm a fresh
 authorization. Historical records remain readable; an order missing on the
 current account does not release quota for an unbound historical usage.
 
-Historical records remain visible locally. Exchange reconciliation may update
-an older record only when Trader can verify the original credential and
-route in the gateway that signs the read. If the original binding is absent,
-verify against the original account manually; Trader cannot settle it from a
-different account. Replaying the same request with the same authorization
+Stored automatic-trading records remain visible locally. To update a record
+through exchange reconciliation, its original credential and route must match
+the current 0.1.0 gateway binding. If they do not match, review the original
+account manually; Trader cannot settle the record using another binding. Replaying the same request with the same authorization
 and idempotency key returns its recorded state before checking Vault or
 requiring authorization for a new send.
 
@@ -487,7 +486,7 @@ A successful response uses `status=STATE_RESTORED_DISABLED`, reports how many AC
 
 For each unresolved usage, run `resolve-auto-usage` with only the usage identity below. The facade performs the official read-only WEEX query itself; it rejects caller-supplied outcome, evidence source, and order ID fields. Only a complete, unique result bound to the local usage and order mapping can resolve the record. A timeout, disconnect, ambiguous result, mismatched client/order ID, or unsupported Futures client-ID lookup remains `REVIEW_REQUIRED`.
 
-An order missing from a read-only query is not proof of rejection or non-delivery. Automatic quota release requires either verified local no-send evidence or a verified whole-request denial recorded with the terminal grant in the same ledger transaction. A rejection label by itself, including one persisted by MCP 0.3.20, can only supply the original account binding for read-only lookup. For partial results, record verified accepted legs and retain reservations for other legs without proof. Recovery does not send or retry orders.
+An order missing from a read-only query is not proof of rejection or non-delivery. Automatic quota release requires either verified local no-send evidence or a verified whole-request denial recorded with the terminal grant in the same ledger transaction. A rejection label by itself is not proof of non-delivery and does not release quota. For partial results, record verified accepted legs and retain reservations for other legs without proof. Recovery does not send or retry orders.
 
 ```json
 {"profile":"main","strategy_id":"<strategy_id>","usage_id":"<usage_id>"}

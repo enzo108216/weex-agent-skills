@@ -133,7 +133,7 @@
       ]
     },
     "references/mcp-boundary-contract-v2.json": {
-      "role": "Non-active MCP/Trader candidate contract for local verification of unified package 0.3.21 and grant v2, including terminal receipts, restart recovery, Host-private reconciliation with closed safe evidence, Gateway grant construction, manual intent binding, local reviewed archival, and the unchanged 14 Direct mutation tool definitions.",
+      "role": "Non-active MCP/Trader candidate contract for local verification of unified package 0.1.0 and grant v2, including terminal receipts, restart recovery, Host-private reconciliation with closed safe evidence, Gateway grant construction, manual intent binding, local reviewed archival, and the unchanged 14 Direct mutation tool definitions.",
       "when": [
         "implementing or reviewing the coordinated MCP and Trader boundary migration",
         "checking the exact candidate Direct tool, owner, grant terminal, recovery, outcome, and permission contracts",
@@ -147,7 +147,7 @@
       ]
     },
     "references/mcp-boundary-contract-v1.json": {
-      "role": "Immutable historical and superseded package 0.3.0/grant-v1 boundary evidence retained for digest verification, old/new compatibility, and the v2 supersedes binding.",
+      "role": "Immutable historical and superseded package 0.3.0/grant-v1 boundary evidence retained for digest verification and the v2 supersedes binding; not a supported runtime contract.",
       "when": [
         "verifying that the historical v1 bytes and digest remain unchanged",
         "checking the v2 supersedes relationship or an old/new contract matrix"

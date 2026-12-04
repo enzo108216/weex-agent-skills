@@ -2859,7 +2859,7 @@ class AutoTradeState:
         code = _prewrite_denial_code(rejection_proof)
         if code is None or terminal_state != "DEFINITIVE_REJECTION" or outcome_digest != _definitive_rejection_digest():
             raise ValueError("DELEGATED_REJECTION_PROOF_INVALID")
-        runtime = load_persisted_grant_models(expected_version="0.3.21")
+        runtime = load_persisted_grant_models(expected_version="0.1.0")
         with self._auto_grant_transaction() as connection:
             row = _bound_auto_grant(connection, grant_id, principal_id, account_binding_id, tool_name)
             if not claim_id or row["claim_id"] != claim_id or not _has_valid_grant_claim(row):

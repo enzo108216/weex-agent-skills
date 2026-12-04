@@ -681,16 +681,8 @@ class McpTradeFacade:
                 code="manual_review_required",
                 message="This historical intent has no complete PreparedMutation for reconciliation.",
             )
-        saved_boundary = current["contract_versions"]["boundary_contract_digest"]
         try:
-            reconciliation_options = (
-                {"boundary_contract_digest": saved_boundary}
-                if saved_boundary != self._contract_versions["boundary_contract_digest"]
-                else {}
-            )
-            result = self._get_gateway().reconcile_mutation(
-                prepared, now_ms=active_now, **reconciliation_options
-            )
+            result = self._get_gateway().reconcile_mutation(prepared, now_ms=active_now)
             if archive_digest is not None:
                 archive = _archive_preview_for_result(current, result)
                 if archive is None or archive["archive_digest"] != archive_digest:
@@ -942,13 +934,13 @@ def _candidate_contract_versions(mapping: Mapping[str, Any]) -> dict[str, str]:
         ),
     }
     if result != {
-        "package": "0.3.21",
+        "package": "0.1.0",
         "tool_contract": "2",
         "prepare": "1",
         "intent": "2",
         "grant": "2",
         "boundary_contract_digest": (
-            "sha256:393fe37f8f4922e2be7961bae7b68811ebd693d55d9ba41e69f543cf41a4071f"
+            "sha256:73194dd0b1892f6050ca073be009cfaab60b92da033cf08fc852a041320027a0"
         ),
     }:
         raise McpTradeCompatibilityError(

@@ -135,7 +135,7 @@ class McpBoundaryContractTests(unittest.TestCase):
         contract = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 
         self.assertEqual(contract["schema_version"], 2)
-        self.assertEqual(contract["candidate_versions"]["package"], "0.3.21")
+        self.assertEqual(contract["candidate_versions"]["package"], "0.1.0")
         self.assertEqual(contract["candidate_versions"]["grant"], "2")
         self.assertEqual(
             contract["source_baselines"],
@@ -527,6 +527,32 @@ class McpBoundaryContractTests(unittest.TestCase):
         self.assertEqual(contract["approval"]["approved_at"], "2026-11-27")
         self.assertIn("production", contract["approval"]["excluded"])
 
+    def test_active_v2_cannot_admit_old_package_by_dropping_experimental_status(self) -> None:
+        validator = load_validator()
+        contract = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
+        historical_v1 = json.loads(CONTRACT_V1_PATH.read_text(encoding="utf-8"))
+        contract.pop("experimental_status", None)
+        contract["candidate_versions"]["package"] = "0.3.4"
+
+        with self.assertRaisesRegex(ValueError, "boundary v2 candidate versions"):
+            validator.validate_v2_revision(contract, historical_v1, contract["manual_intent_contract"]["schema_digest"])
+
+    def test_manual_intent_validator_rejects_unreleased_package_candidates(self) -> None:
+        validator = load_validator()
+        contract = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
+        manual_intent = json.loads(MANUAL_INTENT_PATH.read_text(encoding="utf-8"))
+        packages = manual_intent["properties"]["contract_versions"]["properties"]
+        packages["package"] = {
+            "enum": [
+                "0.1.0", "0.3.21", "0.3.20", "0.3.19", "0.3.17", "0.3.15", "0.3.14",
+                "0.3.13", "0.3.12", "0.3.11", "0.3.8", "0.3.6", "0.3.4", "0.3.3", "0.3.2", "0.3.1",
+            ],
+        }
+
+        with mock.patch.object(validator, "canonical_digest", return_value=manual_intent["schema_digest"]):
+            with self.assertRaisesRegex(ValueError, "manual intent contract versions"):
+                validator.validate_manual_intent_contract(manual_intent, contract)
+
     def test_manual_intent_v2_schema_binds_fsm_reconcile_and_terminal_audit(self) -> None:
         validator = load_validator()
         schema = json.loads(MANUAL_INTENT_PATH.read_text(encoding="utf-8"))
@@ -536,7 +562,7 @@ class McpBoundaryContractTests(unittest.TestCase):
         self.assertEqual(schema["intent_version"], 2)
         self.assertEqual(
             schema["properties"]["contract_versions"]["properties"]["package"],
-            {"enum": ["0.3.21", "0.3.20", "0.3.19", "0.3.17", "0.3.15", "0.3.14", "0.3.13", "0.3.12", "0.3.11", "0.3.8", "0.3.6", "0.3.4", "0.3.3", "0.3.2", "0.3.1"]},
+            {"enum": ["0.1.0"]},
         )
         self.assertEqual(
             schema["properties"]["state"]["enum"],
@@ -619,6 +645,11 @@ class McpBoundaryContractTests(unittest.TestCase):
         }
         self.assertIn("prepared_mutation", legacy_forbidden)
         self.assertIn("grant", legacy_forbidden)
+        self.assertNotIn("contract_versions", legacy_forbidden)
+        self.assertEqual(
+            legacy_envelope["properties"]["state"],
+            {"enum": ["REVIEW_REQUIRED", "LEGACY_INVALIDATED"]},
+        )
         self.assertEqual(
             legacy_envelope["properties"]["reconciliation"]["properties"][
                 "template"
@@ -627,6 +658,13 @@ class McpBoundaryContractTests(unittest.TestCase):
         )
         state_conditions = validator._conditional_map(schema["allOf"], "state")
         self.assertEqual(set(state_conditions), set(schema["properties"]["state"]["enum"]))
+        self.assertEqual(state_conditions["LEGACY_INVALIDATED"]["then"]["required"], ["contract_versions"])
+        raw_rest_review = state_conditions["REVIEW_REQUIRED"]["then"]["oneOf"][1]
+        self.assertEqual(raw_rest_review["not"], {"required": ["contract_versions"]})
+        self.assertEqual(
+            raw_rest_review["properties"]["reconciliation"],
+            {"properties": {"status": {"const": "MANUAL_REVIEW_REQUIRED"}}, "required": ["status"]},
+        )
         reconciliation = schema["properties"]["reconciliation"]
         reconcile_conditions = validator._conditional_map(
             reconciliation["allOf"],
@@ -814,6 +852,35 @@ class McpBoundaryContractTests(unittest.TestCase):
                 inventory=inventory,
                 matrix=matrix,
             )
+
+    def test_validator_rejects_legacy_intent_state_binding_drift(self) -> None:
+        validator = load_validator()
+        contract = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
+        for drift, expected in (
+            ("versionless_invalidation", "LEGACY_INVALIDATED contract versions"),
+            ("terminal_sparse_record", "legacy envelope states"),
+            ("versioned_rest_review", "legacy review envelope"),
+            ("resolved_rest_review", "legacy review envelope"),
+        ):
+            with self.subTest(drift=drift):
+                schema = json.loads(MANUAL_INTENT_PATH.read_text(encoding="utf-8"))
+                states = validator._conditional_map(schema["allOf"], "state")
+                if drift == "versionless_invalidation":
+                    states["LEGACY_INVALIDATED"]["then"].pop("required", None)
+                elif drift == "terminal_sparse_record":
+                    schema["oneOf"][1]["properties"]["state"]["enum"].append("ACCEPTED")
+                elif drift == "versioned_rest_review":
+                    states["REVIEW_REQUIRED"]["then"]["oneOf"][1].pop("not", None)
+                else:
+                    states["REVIEW_REQUIRED"]["then"]["oneOf"][1]["properties"]["reconciliation"] = {
+                        "properties": {"status": {"const": "RESOLVED_ACCEPTED"}}, "required": ["status"],
+                    }
+
+                with (
+                    mock.patch.object(validator, "canonical_digest", return_value=schema["schema_digest"]),
+                    self.assertRaisesRegex(ValueError, expected),
+                ):
+                    validator.validate_manual_intent_contract(schema, contract)
 
     def test_validator_rejects_manual_intent_component_version_drift(self) -> None:
         validator = load_validator()
@@ -1256,6 +1323,20 @@ class McpBoundaryContractTests(unittest.TestCase):
 
         self.assertEqual(report["phase"], "artifact_pin")
         self.assertEqual(report["artifact_source_commit"], "f" * 40)
+
+    def test_marking_an_artifact_published_does_not_relax_the_pin(self) -> None:
+        pair_validator = load_pair_validator()
+        contract = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
+        mapping = json.loads(MAPPING_PATH.read_text(encoding="utf-8"))
+        candidate = mapping["verified_mcp_candidate"]
+        expected = dict(candidate["distribution_sha256"])
+        candidate["publication_status"] = "published"
+
+        checked = pair_validator.validate_artifact_pin_candidate(contract=contract, mapping=mapping)
+        self.assertEqual(checked["distribution_sha256"], expected)
+        candidate["distribution_sha256"]["wheel"] = ""
+        with self.assertRaisesRegex(ValueError, "hash"):
+            pair_validator.validate_artifact_pin_candidate(contract=contract, mapping=mapping)
 
     def test_artifact_pin_can_include_one_market_only_public_composition(self) -> None:
         pair = load_pair_validator()

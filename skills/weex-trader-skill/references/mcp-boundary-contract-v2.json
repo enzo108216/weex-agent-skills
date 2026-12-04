@@ -32,13 +32,13 @@
     "transaction.place_pending_order",
     "transaction.place_tp_sl_order"
   ],
-  "boundary_contract_digest": "sha256:393fe37f8f4922e2be7961bae7b68811ebd693d55d9ba41e69f543cf41a4071f",
+  "boundary_contract_digest": "sha256:73194dd0b1892f6050ca073be009cfaab60b92da033cf08fc852a041320027a0",
   "candidate_versions": {
     "grant": "2",
     "intent": "2",
     "manifest": "2",
     "output": "1",
-    "package": "0.3.21",
+    "package": "0.1.0",
     "prepare": "1",
     "request_description": "2",
     "status": "CANDIDATE_NEEDS_RELEASE_OWNER",
@@ -15783,7 +15783,7 @@
   "legacy_write_mapping_digest": "sha256:9699ae17fb0409d4e2a8581ea60583c729a767d0374c6c05ae901bdf6e8f5631",
   "manual_intent_contract": {
     "path": "references/manual-mutation-intent-v2.json",
-    "schema_digest": "sha256:ec550919f42ba031cf33a1521b3d82b50449ffda2cf1e8421e32ccab92ab7547",
+    "schema_digest": "sha256:7858d18281f0ba3d50004fe1663fca9c30c3b7124f53143cb926d5ba165b41e5",
     "schema_version": 2
   },
   "mcp_host_private_api": {

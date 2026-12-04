@@ -25,13 +25,15 @@ DIRECT_DIGEST = "sha256:" + "2" * 64
 LEGACY_DIGEST = "sha256:" + "3" * 64
 INVENTORY_DIGEST = "sha256:" + "4" * 64
 MATRIX_DIGEST = "sha256:" + "5" * 64
+PREVIOUS_0_3_BOUNDARY = "sha256:50ab356f9111213320c8f0dd140c2a494bc0611d88c39dff390bdec8d61e8c58"
+PREVIOUS_0_1_BOUNDARY = "sha256:752addda3a45b916e7617bb83356a4b3e17c4f2c9a07399ba8bc170afac8cdee"
 SOURCE_CATALOG_DIGESTS = {
     "contract": "sha256:" + "6" * 64,
     "spot": "sha256:" + "7" * 64,
     "partner": "sha256:" + "8" * 64,
 }
 VERSIONS = {
-    "package": "0.3.4",
+    "package": "0.1.0",
     "tool_contract": "2",
     "manifest": "2",
     "output": "1",
@@ -139,7 +141,7 @@ def build_manifest(tools: list[dict[str, object]], *, trade_enabled: bool) -> di
     )
     manifest: dict[str, object] = {
         "manifest_version": 2,
-        "package_version": "0.3.4",
+        "package_version": VERSIONS["package"],
         "tool_contract_version": "2",
         "runtime_profile": "local_user",
         "trade_enabled": trade_enabled,
@@ -159,7 +161,7 @@ def build_static_manifest(tools: list[dict[str, object]]) -> dict[str, object]:
     manifest: dict[str, object] = {
         "status": "CANDIDATE_NEEDS_RELEASE_OWNER",
         "versions": dict(VERSIONS),
-        "package_version": "0.3.4",
+        "package_version": VERSIONS["package"],
         "composition_kind": "local_user",
         "tools": [item["name"] for item in projections],
         "input_schema_digest": canonical_digest(
@@ -220,7 +222,7 @@ def mapping_for(
         "mapping_version": "trader-mcp-capability-v2",
         "verified_mcp_candidate": {
             "official_repository": "https://github.com/weex-labs/weex-mcp",
-            "package_version": "0.3.4",
+            "package_version": VERSIONS["package"],
             "tool_contract_version": "2",
             "manifest_version": 2,
             "source_commit": "45c7bf5ae63db360cf6ec0e18d92806d3f416391",
@@ -480,7 +482,7 @@ class GrantConsumerSpy:
         raise AttributeError(name)
 
 
-def fake_runtime(service: FakeService, *, package_version: str = "0.3.4"):
+def fake_runtime(service: FakeService, *, package_version: str = VERSIONS["package"]):
     def build_local_user_service(**kwargs):
         service.settings = kwargs["settings"]
         service.secret_provider = kwargs["secret_provider"]
@@ -497,7 +499,7 @@ def fake_runtime(service: FakeService, *, package_version: str = "0.3.4"):
                 "Accept": "application/json",
                 "Content-Type": "application/json",
                 "locale": "en-US",
-                "User-Agent": "weex-mcp/0.3",
+                "User-Agent": "weex-mcp/0.1",
                 **(
                     {
                         "ACCESS-KEY": "***",
@@ -558,6 +560,15 @@ class GatewayFixture(unittest.TestCase):
     def credential_loader(self, profile_id: str):
         self.credential_loads.append(profile_id)
         return self.credentials
+
+    def saved_fingerprint_for_boundary(self, boundary_digest: str) -> str:
+        domain = b"weex-trader-local-mcp-credential-v2\0"
+        key = hmac.digest(self.binding_key.encode(), domain + boundary_digest.encode(), "sha256")
+        credentials = json.dumps(
+            {"profile_id": "profile-a", **vars(self.credentials)},
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        ).encode()
+        return "fp_" + hmac.digest(key, domain + credentials, "sha256").hex()
 
     @staticmethod
     def profile_loader(profile_id: str):
@@ -767,7 +778,7 @@ class LocalMcpGatewayTests(GatewayFixture):
             timeout_seconds=7.5,
             request_locale="zh-CN",
         )
-        self.assertEqual(gateway.runtime_status()["version"], "0.3.4")
+        self.assertEqual(gateway.runtime_status()["version"], "0.1.0")
         self.assertEqual(
             service.settings.spot_base_url,
             "https://stg-spotpro-openapi.weex.tech",
@@ -885,46 +896,30 @@ class LocalMcpGatewayTests(GatewayFixture):
                 self.assertFalse(any(method == "tools/call" for method, _, _ in service.calls))
         self.assertEqual(signed_keys, ["AK_ONE"])
 
-    def test_historical_account_read_uses_a_matching_previous_contract_binding(self) -> None:
-        for previous_digest in (
-            "sha256:50ab356f9111213320c8f0dd140c2a494bc0611d88c39dff390bdec8d61e8c58",
-            "sha256:3c84f0c2017dc6f6b2a42b235463489fe10ca07a808330ea1d6c25b832214c09",
-            "sha256:fb84785970590dfd5d0f2bb5dc99dbf8f2de5f14a72afd94abd84d4a5b2ee347",
-        ):
-            with self.subTest(previous_digest=previous_digest):
-                self._assert_historical_account_read(previous_digest)
-
-    def _assert_historical_account_read(self, previous_digest: str) -> None:
-        gateway, active_service = self.make_gateway(trade_enabled=False)
-        previous = gateway._context(execution_grant=None, request_id="stored", previous_reconciliation=previous_digest)
-        binding = {
-            "route_fingerprint": previous.account_binding.route_fingerprint,
-            "credential_fingerprint": previous.credential_binding.credential_fingerprint,
-        }
-        signed = []
-
-        def build_read_service(*, settings, secret_provider):
-            self.assertFalse(settings.trade_enabled)
-            self.assertIsNot(secret_provider, active_service.secret_provider)
-
-            def read(request, *, context):
-                resolved = secret_provider.resolve(
-                    invocation_context=context,
-                    required_capabilities=frozenset({"account.spot.get_balance", "accountDetails"}),
-                )
-                self.assertIsNone(context.execution_grant)
-                self.assertEqual(resolved.fingerprint, binding["credential_fingerprint"])
-                signed.append(resolved.api_key)
-                return {"jsonrpc": "2.0", "id": request["id"],
-                        "result": {"structuredContent": {"ok": True, "data": {}}, "isError": False}}
-
-            return SimpleNamespace(handle_jsonrpc=read)
-
-        with mock.patch.object(gateway._runtime, "build_local_user_service", side_effect=build_read_service):
-            result = gateway.call_typed_tool("account_get_balance", {"market": "spot"}, reconciliation_binding=binding)
-        self.assertFalse(result["is_error"])
-        self.assertEqual(signed, ["AK_ONE"])
-        self.assertFalse(any(method == "tools/call" for method, _, _ in active_service.calls))
+    def test_bound_account_read_rejects_previous_credential_fingerprints(self) -> None:
+        gateway, service = self.make_gateway(trade_enabled=False)
+        current = gateway._context(execution_grant=None, request_id="stored")
+        for previous_boundary in (PREVIOUS_0_3_BOUNDARY, PREVIOUS_0_1_BOUNDARY):
+            with self.subTest(previous_boundary=previous_boundary):
+                binding = {
+                    "route_fingerprint": current.account_binding.route_fingerprint,
+                    "credential_fingerprint": self.saved_fingerprint_for_boundary(previous_boundary),
+                }
+                self.credential_loads.clear()
+                service.calls.clear()
+                with (
+                    mock.patch.object(gateway._runtime, "build_local_user_service", return_value=service) as build_service,
+                    mock.patch.object(service.secret_provider, "resolve") as resolve,
+                ):
+                    with self.assertRaises(self.gateway_module.McpGatewayError) as caught:
+                        gateway.call_typed_tool(
+                            "account_get_balance", {"market": "spot"}, reconciliation_binding=binding,
+                        )
+                    self.assertEqual(caught.exception.code, "reconciliation_binding_mismatch")
+                    build_service.assert_not_called()
+                    resolve.assert_not_called()
+                self.assertFalse(any(method == "tools/call" for method, _, _ in service.calls))
+                self.assertEqual(self.credential_loads, ["profile-a"])
 
     def test_binding_key_rotation_rejects_private_call_before_tool_dispatch(self) -> None:
         gateway, service = self.make_gateway(trade_enabled=False)
@@ -1178,10 +1173,7 @@ class LocalMcpGatewayTests(GatewayFixture):
         private = mock.Mock(return_value=SimpleNamespace(to_dict=lambda: payload))
         service.reconcile_mutation = private
         active_boundary = gateway._expected_candidate["boundary_contract_digest"]
-        with mock.patch.object(
-            self.gateway_module, "_PREVIOUS_RECONCILIATION_BOUNDARY_DIGESTS", (active_boundary,), create=True,
-        ):
-            result = gateway.reconcile_mutation(prepared, now_ms=300, boundary_contract_digest=active_boundary)
+        result = gateway.reconcile_mutation(prepared, now_ms=300, boundary_contract_digest=active_boundary)
 
         arguments = private.call_args.kwargs
         self.assertEqual(arguments["prepared_mutation"], prepared)
@@ -1363,89 +1355,38 @@ class LocalMcpGatewayTests(GatewayFixture):
         self.assertEqual(failed["status"], "UNRESOLVED")
         self.assertNotIn("archive_evidence", failed)
 
-    def test_previous_candidate_reconciliation_uses_isolated_read_binding(self) -> None:
-        for previous_contract in (
-            "sha256:50ab356f9111213320c8f0dd140c2a494bc0611d88c39dff390bdec8d61e8c58",
-            "sha256:3c84f0c2017dc6f6b2a42b235463489fe10ca07a808330ea1d6c25b832214c09",
-            "sha256:1c17878863b52b5485486af96a6d15f47e10e93d1ffdfab7941598833412ca5d",
-            "sha256:0a3c33d12f3c793fa80a042168a3f991e442b1f9f664a3efcb1a5e0da0ce9deb",
-            "sha256:a6762cafe7b9338b658252e6048582c2be8fca0bc1b5c730223ff807868be9b9",
-            "sha256:a08c5997ab1ef4698ad1bd37ff89378fedf340600dde668d0f9fc5fc256b7b10",
-        ):
-            with self.subTest(previous_contract=previous_contract):
-                self._assert_previous_reconciliation_is_isolated(previous_contract)
-
-    def _assert_previous_reconciliation_is_isolated(self, previous_contract: str) -> None:
+    def test_reconciliation_rejects_previous_boundary_digests_before_vault_or_reads(self) -> None:
         gateway, service = self.make_gateway(trade_enabled=True, grant_consumer=object())
         arguments = {"market": "spot", "symbol": "BTCUSDT", "client_order_id": "client-1"}
         active = gateway.prepare_mutation("trade_place_order", arguments)
-        fingerprint_domain = b"weex-trader-local-mcp-credential-v2\0"
-        previous_key = hmac.digest(
-            self.binding_key.encode(), fingerprint_domain + previous_contract.encode(), "sha256",
-        )
-        credential_values = json.dumps(
-            {"profile_id": "profile-a", **vars(self.credentials)},
-            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-        ).encode()
-        previous_fingerprint = "fp_" + hmac.digest(
-            previous_key, fingerprint_domain + credential_values, "sha256",
-        ).hex()
-        self.assertNotEqual(previous_fingerprint, active["credential_fingerprint"])
-        prepared = {**active, "credential_fingerprint": previous_fingerprint}
         payload = {
-            "tool_name": prepared["tool_name"],
-            "prepared_artifact_digest": prepared["prepared_artifact_digest"],
+            "tool_name": active["tool_name"],
+            "prepared_artifact_digest": active["prepared_artifact_digest"],
             "status": "RESOLVED_ACCEPTED",
             "result": "ACCEPTED",
             "observed_at": 300,
             "evidence": {"kind": "query"},
             "evidence_digest": "sha256:" + "9" * 64,
         }
-        private_read = mock.Mock(return_value=SimpleNamespace(to_dict=lambda: payload))
-        old_read_service = SimpleNamespace(reconcile_mutation=private_read)
-        with mock.patch.object(
-            gateway._runtime, "build_local_user_service", return_value=old_read_service,
-        ) as build_read_service:
-            self.assertEqual(
-                gateway.reconcile_mutation(
-                    prepared, now_ms=300, boundary_contract_digest=previous_contract,
-                )["status"],
-                "RESOLVED_ACCEPTED",
-            )
-            build_read_service.assert_called_once()
-            service_options = build_read_service.call_args.kwargs
-            self.assertFalse(service_options["settings"].trade_enabled)
-            self.assertNotIn("grant_consumer", service_options)
-            self.assertTrue(service.settings.trade_enabled)
-            self.assertIsNot(service_options["secret_provider"], service.secret_provider)
-            context = private_read.call_args.kwargs["invocation_context"]
-            self.assertIsNone(context.execution_grant)
-            self.assertEqual(
-                context.credential_binding.host_policy_capabilities,
-                frozenset({"account.spot.get_balance"}),
-            )
-            resolved = service_options["secret_provider"].resolve(
-                invocation_context=context,
-                required_capabilities=frozenset({"account.spot.get_balance", "accountDetails"}),
-            )
-            self.assertEqual(resolved.fingerprint, previous_fingerprint)
-            with mock.patch.object(self.credentials, "api_secret", "SK_ROTATED"):
-                with self.assertRaises(self.gateway_module.McpGatewayError):
-                    gateway.reconcile_mutation(
-                        prepared, now_ms=300, boundary_contract_digest=previous_contract,
-                    )
-            with self.assertRaises(self.gateway_module.McpGatewayError):
-                gateway.reconcile_mutation(
-                    {**prepared, "route_fingerprint": "sha256:" + "8" * 64},
-                    now_ms=300, boundary_contract_digest=previous_contract,
-                )
-            with self.assertRaises(self.gateway_module.McpGatewayError):
-                gateway.reconcile_mutation(
-                    prepared, now_ms=300, boundary_contract_digest="sha256:" + "0" * 64,
-                )
-            private_read.assert_called_once()
-
-        self.assertEqual(gateway.prepare_mutation("trade_place_order", arguments), active)
+        for previous_boundary in (PREVIOUS_0_3_BOUNDARY, PREVIOUS_0_1_BOUNDARY):
+            with self.subTest(previous_boundary=previous_boundary):
+                self.assertNotEqual(previous_boundary, boundary_contract()["boundary_contract_digest"])
+                prepared = {**active, "credential_fingerprint": self.saved_fingerprint_for_boundary(previous_boundary)}
+                self.credential_loads.clear()
+                service.calls.clear()
+                service.reconcile_mutation = mock.Mock(return_value=SimpleNamespace(to_dict=lambda: payload))
+                with mock.patch.object(
+                    gateway._runtime, "build_local_user_service", return_value=service,
+                ) as build_service:
+                    with self.assertRaises(self.gateway_module.McpGatewayError) as caught:
+                        gateway.reconcile_mutation(
+                            prepared, now_ms=300, boundary_contract_digest=previous_boundary,
+                        )
+                    self.assertEqual(caught.exception.code, "invalid_arguments")
+                    build_service.assert_not_called()
+                self.assertEqual(self.credential_loads, [])
+                self.assertEqual(service.calls, [])
+                service.reconcile_mutation.assert_not_called()
 
     def test_direct_call_requires_execution_grant_only_in_context(self) -> None:
         gateway, service = self.make_gateway(

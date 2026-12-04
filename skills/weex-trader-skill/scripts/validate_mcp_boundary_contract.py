@@ -18,6 +18,7 @@ MANUAL_INTENT_REL = Path("references/manual-mutation-intent-v2.json")
 INVENTORY_REL = Path("references/mcp-compat-field-inventory-v1.json")
 MATRIX_REL = Path("references/mcp-compat-field-source-matrix-v1.json")
 MAPPING_REL = Path("references/mcp-capability-mapping.json")
+_ACTIVE_V2_PACKAGE = "0.1.0"
 DEFINITION_RELS = {
     "contract": Path("references/contract-api-definitions.json"),
     "spot": Path("references/spot-api-definitions.json"),
@@ -315,7 +316,7 @@ EXPECTED_INTENT_REQUIRED = {
     "legacy",
 }
 EXPECTED_V2_INTENT_REQUIRED = EXPECTED_INTENT_PROPERTIES
-EXPECTED_LEGACY_FORBIDDEN_FIELDS = EXPECTED_INTENT_PROPERTIES - EXPECTED_INTENT_REQUIRED
+EXPECTED_LEGACY_FORBIDDEN_FIELDS = EXPECTED_INTENT_PROPERTIES - EXPECTED_INTENT_REQUIRED - {"contract_versions"}
 
 
 def canonical_digest(value: Any) -> str:
@@ -677,12 +678,7 @@ def validate_manual_intent_contract(
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "package": {
-                "enum": [
-                    boundary_contract["candidate_versions"]["package"],
-                    "0.3.20", "0.3.19", "0.3.17", "0.3.15", "0.3.14", "0.3.13", "0.3.12", "0.3.11", "0.3.8", "0.3.6", "0.3.4", "0.3.3", "0.3.2", "0.3.1",
-                ],
-            },
+            "package": {"enum": [_ACTIVE_V2_PACKAGE]},
             "tool_contract": {"const": "2"},
             "prepare": {"const": "1"},
             "intent": {"const": "2"},
@@ -722,6 +718,8 @@ def validate_manual_intent_contract(
         raise ValueError("manual intent complete v2 reconciliation binding mismatch")
     if set(legacy_branch.get("required", [])) != EXPECTED_INTENT_REQUIRED:
         raise ValueError("manual intent legacy envelope required fields mismatch")
+    if legacy_branch.get("properties", {}).get("state") != {"enum": ["REVIEW_REQUIRED", "LEGACY_INVALIDATED"]}:
+        raise ValueError("manual intent legacy envelope states mismatch")
     legacy_forbidden = {
         tuple(rule.get("required", []))
         for rule in legacy_branch.get("not", {}).get("anyOf", [])
@@ -940,6 +938,15 @@ def validate_manual_intent_contract(
         "migration",
     ) != "REVIEW_REQUIRED":
         raise ValueError("manual intent review grant/legacy mismatch")
+    legacy_review = review_branches[1]
+    if (
+        legacy_review.get("not") != {"required": ["contract_versions"]}
+        or legacy_review.get("properties", {}).get("reconciliation") != {
+            "properties": {"status": {"const": "MANUAL_REVIEW_REQUIRED"}},
+            "required": ["status"],
+        }
+    ):
+        raise ValueError("manual intent legacy review envelope mismatch")
     review_statuses = (
         state_conditions["REVIEW_REQUIRED"]
         .get("then", {})
@@ -951,9 +958,10 @@ def validate_manual_intent_contract(
     )
     if review_statuses != EXPECTED_RECONCILIATION_STATUSES[1:]:
         raise ValueError("manual intent review reconciliation mismatch")
-    invalidated_properties = state_conditions["LEGACY_INVALIDATED"]["then"][
-        "properties"
-    ]
+    invalidated = state_conditions["LEGACY_INVALIDATED"]["then"]
+    if invalidated.get("required") != ["contract_versions"]:
+        raise ValueError("manual intent LEGACY_INVALIDATED contract versions mismatch")
+    invalidated_properties = invalidated["properties"]
     invalidated_legacy = invalidated_properties["legacy"]
     if _second_all_of_property_const(
         invalidated_legacy,
@@ -1012,7 +1020,7 @@ def validate_manual_intent_contract(
         "legacy previews are never converted into v2 grants.",
         "The legacy migration envelope stores only source metadata and reconciliation evidence; it never fabricates PreparedMutation, grant, binding, argument, digest, or request identity fields.",
         "PreparedMutation expires_at is Unix milliseconds and is never multiplied by 1000.",
-        "Recognized previous package records may be read and archived but cannot execute under the current pin.",
+        "Records outside the current package and boundary contract are preserved for manual review and cannot execute or reconcile.",
     ]:
         raise ValueError("manual intent binding invariants are missing")
     audit = manual_intent.get("$defs", {}).get("terminal_audit_record")
@@ -1376,7 +1384,7 @@ def validate_v2_revision(
     if local_status not in (None, "LOCAL_VALIDATION_ONLY"):
         raise ValueError("boundary v2 experimental status mismatch")
     expected_versions.update({
-        "package": "0.3.21" if local_status == "LOCAL_VALIDATION_ONLY" else "0.3.4",
+        "package": _ACTIVE_V2_PACKAGE,
         "grant": "2",
     })
     if contract.get("candidate_versions") != expected_versions:
