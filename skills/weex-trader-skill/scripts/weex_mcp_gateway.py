@@ -111,6 +111,8 @@ class _McpRuntime:
     ResolvedWeexCredential: Any
     SecretProviderError: Any
     ExecutionGrant: Any
+    PreparedMutationError: Any
+    WeexRestBusinessError: Any
     build_default_service: Any = None
 
 
@@ -263,7 +265,7 @@ def _require_runtime_package(expected_version: str) -> Path:
 
 def _import_runtime_module(package: Path, name: str) -> Any:
     spec = importlib.util.find_spec(name)
-    expected = package / (name.removeprefix("weex_mcp.") + ".py")
+    expected = package.joinpath(*name.removeprefix("weex_mcp.").split(".")).with_suffix(".py")
     if spec is None or spec.origin is None or Path(spec.origin).resolve(strict=True) != expected:
         raise ValueError("unexpected module import origin")
     return importlib.import_module(name)
@@ -277,6 +279,8 @@ def _load_default_runtime(expected_version: str) -> _McpRuntime:
         context_module = _import_runtime_module(package, "weex_mcp.invocation_context")
         secret_module = _import_runtime_module(package, "weex_mcp.secret_provider")
         grant_module = _import_runtime_module(package, "weex_mcp.execution_authorization")
+        trade_module = _import_runtime_module(package, "weex_mcp.trade_execution")
+        error_module = _import_runtime_module(package, "weex_mcp.adapters.rest_errors")
         public_service = _import_runtime_module(package, "weex_mcp.service").build_default_service
         return _McpRuntime(
             package_version=expected_version,
@@ -291,6 +295,8 @@ def _load_default_runtime(expected_version: str) -> _McpRuntime:
             ResolvedWeexCredential=secret_module.ResolvedWeexCredential,
             SecretProviderError=secret_module.SecretProviderError,
             ExecutionGrant=grant_module.ExecutionGrant,
+            PreparedMutationError=trade_module.PreparedMutationError,
+            WeexRestBusinessError=error_module.WeexRestBusinessError,
             build_default_service=public_service,
         )
     except Exception as exc:
@@ -463,6 +469,8 @@ def _runtime_symbols_are_valid(runtime: Any) -> bool:
         "ResolvedWeexCredential",
         "SecretProviderError",
         "ExecutionGrant",
+        "PreparedMutationError",
+        "WeexRestBusinessError",
     )
     return all(getattr(runtime, name, None) is not None for name in required)
 
@@ -1701,6 +1709,14 @@ class LocalMcpGateway:
             raise McpGatewayError(
                 "invalid_arguments", "Caller-controlled credential or authorization fields are forbidden."
             )
+
+        def require_current_deadline(deadline: int | None) -> None:
+            if deadline is not None and int(time.time() * 1000) >= deadline:
+                raise McpGatewayError(
+                    "monitor_deadline_expired", "The monitor deadline expired during preview. No trade request was sent."
+                ) from None
+
+        require_current_deadline(monitor_deadline_ms)
         tools = self._fresh_preflight()
         tool = tools.get(name)
         if tool is None or self._tool_module(tool) != "trade":
@@ -1716,16 +1732,33 @@ class LocalMcpGateway:
             credential_fingerprint=context.credential_binding.credential_fingerprint,
         ):
             raise McpGatewayError("reconciliation_binding_mismatch", "The pinned account changed before mutation preparation.")
+        require_current_deadline(monitor_deadline_ms)
         try:
             prepared = self._service.prepare_mutation(
                 tool_name=name,
                 arguments=dict(arguments),
                 invocation_context=context,
             )
+        except McpGatewayError:
+            raise
+        except Exception as exc:
+            if monitor_deadline_ms is not None:
+                if isinstance(exc, self._runtime.PreparedMutationError) and exc.args == ("credential_invalid",):
+                    # This MCP code can also mean other binding failures. Only report expiry when the clock proves it.
+                    require_current_deadline(monitor_deadline_ms)
+                read_failure = self._monitor_prepare_read_failure(exc)
+                if read_failure is not None:
+                    raise read_failure from None
+                raise McpGatewayError("mcp_protocol_error", "WEEX MCP mutation preparation failed.") from None
+            raise McpGatewayError("mcp_protocol_error", "WEEX MCP mutation preparation failed.") from exc
+        require_current_deadline(monitor_deadline_ms)
+        try:
             payload = prepared.to_dict()
         except McpGatewayError:
             raise
         except Exception as exc:
+            if monitor_deadline_ms is not None:
+                raise McpGatewayError("mcp_protocol_error", "WEEX MCP could not serialize the monitor preview.") from None
             raise McpGatewayError("mcp_protocol_error", "WEEX MCP mutation preparation failed.") from exc
         if (
             not isinstance(payload, dict)
@@ -1738,7 +1771,33 @@ class LocalMcpGateway:
             expires_at = payload.get("expires_at")
             if type(expires_at) is not int or not 0 < expires_at <= monitor_deadline_ms:
                 raise McpGatewayError("mcp_protocol_error", "WEEX MCP did not bind the prepared mutation to the monitor deadline.")
-        return _copy_json_object(payload)
+        result = _copy_json_object(payload)
+        if monitor_deadline_ms is not None:
+            require_current_deadline(expires_at)
+        return result
+
+    def _monitor_prepare_read_failure(self, exc: Exception) -> McpGatewayError | None:
+        detail: list[str] = []
+        if isinstance(exc, TimeoutError):
+            detail.append("timeout")
+        elif isinstance(exc, self._runtime.PreparedMutationError) and exc.args == ("upstream_error",):
+            detail.append("upstream_error")
+        elif isinstance(exc, self._runtime.WeexRestBusinessError):
+            upstream_code = exc.code
+            if isinstance(upstream_code, str) and (
+                re.fullmatch(r"-?[0-9]{1,10}", upstream_code)
+                or upstream_code in {"invalid_response", "invalid_json", "missing_price", "upstream_error"}
+            ):
+                detail.append(f"upstream_code={upstream_code}")
+            http_status = exc.http_status
+            if type(http_status) is int and 100 <= http_status <= 599:
+                detail.append(f"http_status={http_status}")
+        else:
+            return None
+        suffix = f" ({', '.join(detail)})" if detail else ""
+        return McpGatewayError(
+            "mcp_prepare_read_failed", f"WEEX MCP upstream read failed during monitor preparation{suffix}. No trade request was sent."
+        )
 
     def build_execution_grant(
         self,

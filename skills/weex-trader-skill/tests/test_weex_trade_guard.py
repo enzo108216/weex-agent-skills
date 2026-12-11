@@ -1442,6 +1442,29 @@ class TradeGuardTests(unittest.TestCase):
                 trade_guard._save_monitor_bound_preview(prepared, now_ms=200, account_binding=binding)
         save.assert_not_called()
 
+    def test_monitor_preview_saver_rechecks_fresh_expiry_before_persisting(self) -> None:
+        intent = v2_manual_intent(expires_at=900)
+        profile = intent["profile_binding"]
+        binding = trade_guard.local_account_binding_digest(
+            profile_id=profile["profile_id"], route_fingerprint=profile["route_fingerprint"],
+            credential_fingerprint=profile["credential_fingerprint"],
+        )
+        with (
+            mock.patch.object(trade_guard, "time", mock.Mock(time=mock.Mock(return_value=0.9))),
+            mock.patch.object(trade_guard, "save_unclaimed_intent") as save,
+            self.assertRaises(intent_state.IntentStateError) as caught,
+        ):
+            trade_guard._save_monitor_bound_preview(intent, now_ms=500, account_binding=binding)
+        self.assertEqual(caught.exception.code, "monitor_deadline_expired")
+        save.assert_not_called()
+
+        with (
+            mock.patch.object(trade_guard, "time", mock.Mock(time=mock.Mock(return_value=0.8))),
+            mock.patch.object(trade_guard, "save_unclaimed_intent") as save,
+        ):
+            trade_guard._save_monitor_bound_preview(intent, now_ms=500, account_binding=binding)
+        save.assert_called_once_with(intent, now_ms=800)
+
     def test_discard_preview_cli_is_local_and_rejects_the_old_confirmation(self) -> None:
         with (
             tempfile.TemporaryDirectory() as tempdir,

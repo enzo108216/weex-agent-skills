@@ -2309,6 +2309,32 @@ class OrderRiskAnalysisTests(unittest.TestCase):
             "Review the alerts before continuing with order submission.",
         )
 
+    def test_order_risk_leaves_protection_unknown_when_rate_limit_skipped_queries(self) -> None:
+        payload = {
+            "order_preview": {
+                "market": "futures", "symbol": "BTCUSDT", "side": "BUY", "position_side": "LONG",
+                "order_type": "LIMIT", "quantity": 0.01, "price": 1000,
+            },
+            "account_snapshot": {"equity": 1000, "available_balance": 10},
+            "positions": [],
+            "open_orders": [],
+            "conditional_orders": [],
+            "partial": True,
+        }
+        for reason, skipped in (
+            ("futures_order_history_rate_limited", True),
+            ("futures_market_snapshot_unavailable", False),
+        ):
+            with self.subTest(reason=reason):
+                result = analysis.analyze_order_risk({**payload, "degraded_reasons": [reason]})
+                alerts = {alert["type"] for alert in result["alerts"]}
+                self.assertTrue(result["partial"])
+                self.assertTrue(result["confirmation_required"])
+                self.assertIn("low_free_balance", alerts)
+                self.assertEqual("missing_tp_sl" in alerts, not skipped)
+                self.assertEqual(result["tp_sl_review"] is None, skipped)
+                self.assertEqual("futures_tp_sl_state_unavailable" in result["degraded_reasons"], skipped)
+
     def test_analyze_order_risk_cli_text_includes_preview_confirmation_and_partial_context(self) -> None:
         payload = {
             "order_preview": {
@@ -2786,6 +2812,29 @@ class OrderRiskAnalysisTests(unittest.TestCase):
 
         alert_types = {alert["type"] for alert in result["alerts"]}
         self.assertIn("missing_position_protection", alert_types)
+
+    def test_account_risk_leaves_protection_unknown_when_rate_limit_skipped_queries(self) -> None:
+        payload = {
+            "mode": "account_scan",
+            "market": "futures",
+            "account_snapshot": {"equity": 1000, "available_balance": 10},
+            "positions": [{"symbol": "BTCUSDT", "position_side": "LONG", "quantity": 1, "notional": 100}],
+            "recent_orders": [],
+            "open_orders": [],
+            "conditional_orders": [],
+            "partial": True,
+        }
+        for reason, skipped in (
+            ("futures_order_history_rate_limited", True),
+            ("futures_market_snapshot_unavailable", False),
+        ):
+            with self.subTest(reason=reason):
+                result = analysis.analyze_account_risk({**payload, "degraded_reasons": [reason]})
+                alerts = {alert["type"] for alert in result["alerts"]}
+                self.assertTrue(result["partial"])
+                self.assertIn("low_free_balance", alerts)
+                self.assertEqual("missing_position_protection" in alerts, not skipped)
+                self.assertEqual("futures_tp_sl_state_unavailable" in result["degraded_reasons"], skipped)
 
     def test_analyze_account_risk_skips_concentration_when_total_exposure_is_tiny_vs_equity(self) -> None:
         payload = {

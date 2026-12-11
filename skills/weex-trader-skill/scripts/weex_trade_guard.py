@@ -2091,7 +2091,12 @@ def _save_monitor_bound_preview(
     )
     if observed_binding != account_binding:
         raise AggregationInputError("The prepared order does not match the confirmed monitor account binding.")
-    save_unclaimed_intent(intent, now_ms=now_ms)
+    active_now = max(now_ms, int(time.time() * 1000))
+    if intent["expires_at"] <= active_now:
+        raise IntentStateError(
+            "monitor_deadline_expired", "The monitor deadline expired before the preview could be saved. No trade request was sent."
+        )
+    save_unclaimed_intent(intent, now_ms=active_now)
 
 
 def _preview_manual_order_trade(

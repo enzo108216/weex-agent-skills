@@ -284,6 +284,18 @@ class FakeSecretProviderError(ValueError):
         self.message = message
 
 
+class FakePreparedMutationError(ValueError):
+    pass
+
+
+class FakeRestBusinessError(RuntimeError):
+    def __init__(self, code: str, message: str, http_status: int):
+        super().__init__(message)
+        self.code = code
+        self.http_status = http_status
+        self.payload = {"fixture": message}
+
+
 @dataclass(frozen=True)
 class FakePrincipal:
     principal_id: str
@@ -538,6 +550,8 @@ def fake_runtime(service: FakeService, *, package_version: str = VERSIONS["packa
         AuthenticatedInvocationContext=FakeInvocationContext,
         ResolvedWeexCredential=FakeResolvedCredential,
         SecretProviderError=FakeSecretProviderError,
+        PreparedMutationError=FakePreparedMutationError,
+        WeexRestBusinessError=FakeRestBusinessError,
         ExecutionGrant=FakeExecutionGrant,
     )
 
@@ -1004,9 +1018,10 @@ class LocalMcpGatewayTests(GatewayFixture):
         )
         for cutoff, expected_expiry in ((900, 900), (1_500, 1_000)):
             with self.subTest(cutoff=cutoff):
-                prepared = gateway.prepare_mutation(
-                    tool_name, arguments, expected_account_binding=receipt, monitor_deadline_ms=cutoff,
-                )
+                with mock.patch.object(self.gateway_module, "time", SimpleNamespace(time=lambda: 0.5)):
+                    prepared = gateway.prepare_mutation(
+                        tool_name, arguments, expected_account_binding=receipt, monitor_deadline_ms=cutoff,
+                    )
                 _, wire_arguments, context = service.prepares[-1]
                 self.assertEqual(wire_arguments, arguments)
                 self.assertEqual(context.credential_binding.valid_until, cutoff)
@@ -1017,6 +1032,140 @@ class LocalMcpGatewayTests(GatewayFixture):
         with self.assertRaises(self.gateway_module.McpGatewayError):
             gateway.prepare_mutation(tool_name, arguments, monitor_deadline_ms=900)
         self.assertEqual(service.prepares, [])
+
+    def _monitor_prepare_fixture(self):
+        gateway, service = self.make_gateway(trade_enabled=True)
+        name = "trade_place_order"
+        arguments = {"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT",
+                     "client_order_id": "client-1"}
+        ordinary = gateway.prepare_mutation(name, arguments)
+        receipt = self.gateway_module.local_account_binding_digest(
+            profile_id="profile-a", route_fingerprint=ordinary["route_fingerprint"],
+            credential_fingerprint=ordinary["credential_fingerprint"],
+        )
+        service.prepares.clear()
+        return gateway, service, name, arguments, receipt
+
+    def test_monitor_prepare_rejects_already_expired_cutoff_before_mcp_reads(self) -> None:
+        gateway, service, name, arguments, receipt = self._monitor_prepare_fixture()
+        module = self.gateway_module
+
+        with (
+            mock.patch.object(module, "time", SimpleNamespace(time=lambda: 0.9)),
+            self.assertRaises(module.McpGatewayError) as caught,
+        ):
+            gateway.prepare_mutation(name, arguments, expected_account_binding=receipt, monitor_deadline_ms=900)
+
+        self.assertEqual(caught.exception.code, "monitor_deadline_expired")
+        self.assertEqual(service.prepares, [])
+
+    def test_monitor_prepare_rejects_cutoff_crossed_during_read_or_serialization(self) -> None:
+        module = self.gateway_module
+        for stage in ("prepare", "to_dict", "copy"):
+            with self.subTest(stage=stage):
+                gateway, service, name, arguments, receipt = self._monitor_prepare_fixture()
+                clock = mock.Mock(return_value=0.5)
+                original_prepare = service.prepare_mutation
+                original_copy = module._copy_json_object
+
+                def prepare(**kwargs):
+                    prepared = original_prepare(**kwargs)
+                    if stage == "prepare":
+                        clock.return_value = 0.9
+                    elif stage == "to_dict":
+                        to_dict = prepared.to_dict
+
+                        def finish():
+                            clock.return_value = 0.9
+                            return to_dict()
+
+                        prepared.to_dict = finish
+                    return prepared
+
+                def copy_payload(payload):
+                    if stage == "copy":
+                        clock.return_value = 0.9
+                    return original_copy(payload)
+
+                with (
+                    mock.patch.object(module, "time", SimpleNamespace(time=clock)),
+                    mock.patch.object(service, "prepare_mutation", side_effect=prepare),
+                    mock.patch.object(module, "_copy_json_object", side_effect=copy_payload),
+                    self.assertRaises(module.McpGatewayError) as caught,
+                ):
+                    gateway.prepare_mutation(name, arguments, expected_account_binding=receipt, monitor_deadline_ms=900)
+
+                self.assertEqual(caught.exception.code, "monitor_deadline_expired")
+
+    def test_monitor_prepare_reports_known_reads_without_raw_error_or_response(self) -> None:
+        gateway, service, name, arguments, receipt = self._monitor_prepare_fixture()
+        module = self.gateway_module
+        secret = "fixture-secret/private/path"
+        for failure, safe_fragment in (
+            (TimeoutError(secret), "timeout"),
+            (FakePreparedMutationError("upstream_error"), "upstream_error"),
+            (FakeRestBusinessError("-1140", secret, 429), "-1140"),
+            (FakeRestBusinessError(secret, secret, 503), "503"),
+        ):
+            with self.subTest(failure=type(failure).__name__, safe_fragment=safe_fragment):
+                with (
+                    mock.patch.object(module, "time", SimpleNamespace(time=lambda: 0.5)),
+                    mock.patch.object(service, "prepare_mutation", side_effect=failure),
+                    self.assertRaises(module.McpGatewayError) as caught,
+                ):
+                    gateway.prepare_mutation(name, arguments, expected_account_binding=receipt, monitor_deadline_ms=900)
+
+                self.assertEqual(caught.exception.code, "mcp_prepare_read_failed")
+                self.assertIn(safe_fragment, caught.exception.message)
+                self.assertNotIn(secret, caught.exception.message)
+
+    def test_monitor_prepare_distinguishes_elapsed_cutoff_from_unknown_errors(self) -> None:
+        gateway, service, name, arguments, receipt = self._monitor_prepare_fixture()
+        module = self.gateway_module
+        secret = "fixture-secret/private/path"
+        for error, elapsed, expected in (
+            (FakePreparedMutationError("credential_invalid"), True, "monitor_deadline_expired"),
+            (FakePreparedMutationError("credential_invalid"), False, "mcp_protocol_error"),
+            (TimeoutError(secret), True, "mcp_prepare_read_failed"),
+            (FakePreparedMutationError(secret), False, "mcp_protocol_error"),
+            (RuntimeError(secret), False, "mcp_protocol_error"),
+        ):
+            with self.subTest(error=type(error).__name__, elapsed=elapsed, expected=expected):
+                clock = mock.Mock(return_value=0.5)
+
+                def fail(**_kwargs):
+                    if elapsed:
+                        clock.return_value = 0.9
+                    raise error
+
+                with (
+                    mock.patch.object(module, "time", SimpleNamespace(time=clock)),
+                    mock.patch.object(service, "prepare_mutation", side_effect=fail),
+                    self.assertRaises(module.McpGatewayError) as caught,
+                ):
+                    gateway.prepare_mutation(name, arguments, expected_account_binding=receipt, monitor_deadline_ms=900)
+                self.assertEqual(caught.exception.code, expected)
+                self.assertNotIn(secret, caught.exception.message)
+
+    def test_serialization_and_ordinary_preview_errors_remain_generic(self) -> None:
+        gateway, service, name, arguments, receipt = self._monitor_prepare_fixture()
+        module = self.gateway_module
+        secret = "fixture-secret/private/path"
+        with (
+            mock.patch.object(module, "time", SimpleNamespace(time=lambda: 0.5)),
+            mock.patch.object(FakePrepared, "to_dict", side_effect=TimeoutError(secret)),
+            self.assertRaises(module.McpGatewayError) as serialization,
+        ):
+            gateway.prepare_mutation(name, arguments, expected_account_binding=receipt, monitor_deadline_ms=900)
+        with (
+            mock.patch.object(service, "prepare_mutation", side_effect=TimeoutError(secret)),
+            self.assertRaises(module.McpGatewayError) as ordinary,
+        ):
+            gateway.prepare_mutation(name, arguments)
+
+        for error in (serialization.exception, ordinary.exception):
+            self.assertEqual(error.code, "mcp_protocol_error")
+            self.assertNotIn(secret, error.message)
 
     def test_build_execution_grant_uses_trusted_context_without_claim_or_persist(self) -> None:
         consumer = GrantConsumerSpy()
@@ -1754,6 +1903,8 @@ class LocalMcpGatewayTests(GatewayFixture):
                     SecretProviderError=object(),
                 ),
                 "weex_mcp.execution_authorization": SimpleNamespace(ExecutionGrant=object()),
+                "weex_mcp.trade_execution": SimpleNamespace(PreparedMutationError=FakePreparedMutationError),
+                "weex_mcp.adapters.rest_errors": SimpleNamespace(WeexRestBusinessError=FakeRestBusinessError),
             }
             importer.side_effect = lambda _package, name: modules[name]
             runtime = module._load_default_runtime("0.3.4")
@@ -1762,6 +1913,8 @@ class LocalMcpGatewayTests(GatewayFixture):
             modules["weex_mcp.invocation_context"].AuthenticatedInvocationContext,
         )
         self.assertIs(runtime.build_embedded_service, modules["weex_mcp.local"].build_embedded_service)
+        self.assertIs(runtime.PreparedMutationError, FakePreparedMutationError)
+        self.assertIs(runtime.WeexRestBusinessError, FakeRestBusinessError)
         imported = {call.args[1] for call in importer.call_args_list}
         self.assertNotIn("weex_mcp.tenant_context", imported)
 
