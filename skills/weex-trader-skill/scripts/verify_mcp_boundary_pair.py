@@ -284,7 +284,7 @@ def validate_artifact_pin_candidate(
         if (
             not isinstance(profile, dict)
             or set(profile) != expected_profile_fields
-            or profile.get("runtime_profile") not in ("local_user", "default")
+            or profile.get("runtime_profile") not in ("embedded", "default")
             or not isinstance(profile.get("trade_enabled"), bool)
             or isinstance(profile.get("tool_count"), bool)
             or not isinstance(profile.get("tool_count"), int)
@@ -307,8 +307,8 @@ def validate_artifact_pin_candidate(
         ):
             raise ValueError("Trader artifact pin compatibility profiles are invalid")
         seen_compositions.add(composition)
-    local = {("local_user", False), ("local_user", True)}
-    if seen_compositions not in (local, local | {("default", False)}):
+    embedded = {("embedded", False), ("embedded", True)}
+    if seen_compositions not in (embedded, embedded | {("default", False)}):
         raise ValueError("Trader artifact pin compatibility profile matrix is incomplete")
     return candidate
 

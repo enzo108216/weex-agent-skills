@@ -155,7 +155,7 @@ class DoctorMcpTests(unittest.TestCase):
             "expected_version": "0.3.0",
             "package_ok": ready,
             "manifest_ok": ready,
-            "runtime_profile": "local_user",
+            "runtime_profile": "embedded",
             "trade_enabled": trade_enabled,
             "manifest_version": 2,
             "tool_contract_version": "2",
@@ -270,6 +270,8 @@ class DoctorMcpTests(unittest.TestCase):
                     self.assertEqual(report["read_ready"], read_ready)
                     self.assertTrue(report["runtime"]["manifest_ok"])
                     self.assertTrue(report["trade_runtime"]["manifest_ok"])
+                    self.assertEqual(report["runtime"]["runtime_profile"], "embedded")
+                    self.assertEqual(report["trade_runtime"]["runtime_profile"], "embedded")
                     self.assertTrue(report["trade_runtime"]["trade_enabled"])
                     self.assertEqual(report["trade_ready"], trade_ready)
                     self.assertEqual(report["action_required"], action_required)

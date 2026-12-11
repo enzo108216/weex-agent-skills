@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -15,10 +16,10 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 
-def matrix_cases() -> list[dict[str, object]]:
+def matrix_cases(*, same_version: bool = False) -> list[dict[str, object]]:
     pins = {
-        "old": ("0.3.2", "a" * 40, "1" * 64, "sha256:" + "b" * 64),
-        "candidate": ("0.3.3", "c" * 40, "2" * 64, "sha256:" + "d" * 64),
+        "old": ("0.1.0" if same_version else "0.3.2", "a" * 40, "1" * 64, "sha256:" + "b" * 64),
+        "candidate": ("0.1.0" if same_version else "0.3.3", "c" * 40, "2" * 64, "sha256:" + "d" * 64),
     }
     cases = []
     for skill in pins:
@@ -65,7 +66,10 @@ class MatrixDriverTests(unittest.TestCase):
         self.assertFalse(self.validate(cases[:-1]))
         self.assertFalse(self.validate([*cases[:-1], cases[0]]))
 
-    def test_local_matrix_pin_accepts_but_does_not_merge_public_composition(self) -> None:
+    def test_matrix_can_distinguish_two_exact_wheels_with_the_same_version(self) -> None:
+        self.assertTrue(self.validate(matrix_cases(same_version=True)))
+
+    def test_matrix_pins_accept_old_and_embedded_profiles_with_optional_public_composition(self) -> None:
         driver = importlib.import_module("verify_mcp_contract_matrix")
         original = SCRIPTS.parent / "references"
         with tempfile.TemporaryDirectory() as directory:
@@ -77,16 +81,77 @@ class MatrixDriverTests(unittest.TestCase):
             mapping_path = refs / "mcp-capability-mapping.json"
             mapping = json.loads((original / mapping_path.name).read_text(encoding="utf-8"))
             profiles = mapping["verified_mcp_candidate"]["compatibility_profiles"]
+            profiles[:] = [profile for profile in profiles if profile["runtime_profile"] != "default"]
             public = dict(profiles[0], runtime_profile="default", trade_enabled=False, tool_count=13)
             profiles.append(public)
+            for kind in ("local_user", "embedded"):
+                with self.subTest(kind=kind):
+                    for profile in profiles[:-1]:
+                        profile["runtime_profile"] = kind
+                    mapping_path.write_text(json.dumps(mapping), encoding="utf-8")
+                    local = driver._read_pin(trader)["profiles"]
+                    self.assertEqual(set(local), {False, True})
+                    self.assertEqual({profile["runtime_profile"] for profile in local.values()}, {kind})
+            profiles[0]["runtime_profile"] = "local_user"
             mapping_path.write_text(json.dumps(mapping), encoding="utf-8")
-            local = driver._read_pin(trader)["profiles"]
-            self.assertEqual(set(local), {False, True})
-            self.assertEqual(local[False]["runtime_profile"], "local_user")
+            with self.assertRaisesRegex(ValueError, "compatibility profile"):
+                driver._read_pin(trader)
+            profiles[0]["runtime_profile"] = "embedded"
             profiles.append(public)
             mapping_path.write_text(json.dumps(mapping), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "compatibility profile"):
                 driver._read_pin(trader)
+
+    def test_matrix_requires_the_runtime_probe_to_select_the_pinned_profile(self) -> None:
+        driver = importlib.import_module("verify_mcp_contract_matrix")
+        profile = {
+            "runtime_profile": "embedded",
+            "manifest_digest": "sha256:" + "1" * 64,
+            "boundary_static_manifest_digest": "sha256:" + "2" * 64,
+        }
+        pin = {
+            "version": "0.1.0",
+            "profiles": {False: profile},
+            "wheel_sha256": "1" * 64,
+            "mapping_digest": "sha256:" + "3" * 64,
+            "inventory_digest": "sha256:" + "4" * 64,
+            "matrix_digest": "sha256:" + "5" * 64,
+        }
+        status = {
+            "version": "0.1.0",
+            "expected_version": "0.1.0",
+            "runtime_profile": "embedded",
+            "trade_enabled": False,
+            "package_ok": True,
+            "manifest_ok": True,
+            "action_required": None,
+            "manifest_digest": profile["manifest_digest"],
+            "boundary_manifest_digest": profile["boundary_static_manifest_digest"],
+        }
+        for kind, expected in (("embedded", "ready"), ("local_user", "failed")):
+            with self.subTest(kind=kind), mock.patch.object(
+                driver, "_probe_case", return_value=(0, dict(status, runtime_profile=kind)),
+            ):
+                case = driver._matrix_case(
+                    "candidate", "candidate", Path("trader"), Path("python"), "a" * 40,
+                    pin, pin, trade_enabled=False,
+                )
+            self.assertEqual(case["result"], expected)
+
+    def test_current_pair_requires_the_named_embedded_profile(self) -> None:
+        pair = importlib.import_module("verify_mcp_boundary_pair")
+        root = SCRIPTS.parent
+        mapping = json.loads((root / pair.MAPPING_REL).read_text(encoding="utf-8"))
+        contract = pair.load_contract(root)
+        profiles = mapping["verified_mcp_candidate"]["compatibility_profiles"]
+        profiles[:] = [profile for profile in profiles if profile["runtime_profile"] != "default"]
+        for profile in profiles:
+            profile["runtime_profile"] = "embedded"
+        pair.validate_artifact_pin_candidate(contract=contract, mapping=mapping)
+        for profile in profiles:
+            profile["runtime_profile"] = "local_user"
+        with self.assertRaisesRegex(ValueError, "compatibility profile"):
+            pair.validate_artifact_pin_candidate(contract=contract, mapping=mapping)
 
     def test_crossed_readiness_and_unverified_failures_cannot_pass(self) -> None:
         for override in (

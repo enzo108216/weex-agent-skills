@@ -126,7 +126,9 @@ def tool_catalog(*, trade_enabled: bool, extra_trade_tools: tuple[str, ...] = ()
     return sorted(tools, key=lambda item: str(item["name"]))
 
 
-def build_manifest(tools: list[dict[str, object]], *, trade_enabled: bool) -> dict[str, object]:
+def build_manifest(
+    tools: list[dict[str, object]], *, trade_enabled: bool, runtime_profile: str = "embedded"
+) -> dict[str, object]:
     names = sorted(str(tool["name"]) for tool in tools)
     schemas = sorted(
         [
@@ -143,7 +145,7 @@ def build_manifest(tools: list[dict[str, object]], *, trade_enabled: bool) -> di
         "manifest_version": 2,
         "package_version": VERSIONS["package"],
         "tool_contract_version": "2",
-        "runtime_profile": "local_user",
+        "runtime_profile": runtime_profile,
         "trade_enabled": trade_enabled,
         "tools": names,
         "credential_modes": [],
@@ -162,7 +164,7 @@ def build_static_manifest(tools: list[dict[str, object]]) -> dict[str, object]:
         "status": "CANDIDATE_NEEDS_RELEASE_OWNER",
         "versions": dict(VERSIONS),
         "package_version": VERSIONS["package"],
-        "composition_kind": "local_user",
+        "composition_kind": "embedded",
         "tools": [item["name"] for item in projections],
         "input_schema_digest": canonical_digest(
             [{"name": item["name"], "schema": item["inputSchema"]} for item in projections]
@@ -208,7 +210,7 @@ def mapping_for(
         manifest = manifests[trade_enabled]
         profiles.append(
             {
-                "runtime_profile": "local_user",
+                "runtime_profile": "embedded",
                 "trade_enabled": trade_enabled,
                 "tool_count": len(manifest["tools"]),
                 "tool_set_digest": manifest["tool_set_digest"],
@@ -483,13 +485,13 @@ class GrantConsumerSpy:
 
 
 def fake_runtime(service: FakeService, *, package_version: str = VERSIONS["package"]):
-    def build_local_user_service(**kwargs):
+    def build_embedded_service(**kwargs):
         service.settings = kwargs["settings"]
         service.secret_provider = kwargs["secret_provider"]
         service.grant_consumer = kwargs.get("grant_consumer")
         return service
 
-    def describe_request(*, settings, name, arguments):
+    def describe_request(*, settings, name, arguments, runtime_profile="local_user"):
         trade_enabled = bool(getattr(settings, "trade_enabled", False))
         private = name.startswith(("account_", "partner_", "trade_"))
         return {
@@ -518,6 +520,7 @@ def fake_runtime(service: FakeService, *, package_version: str = VERSIONS["packa
                     "compatibility": build_manifest(
                         tool_catalog(trade_enabled=trade_enabled),
                         trade_enabled=trade_enabled,
+                        runtime_profile=runtime_profile,
                     )
                 }
             },
@@ -525,7 +528,7 @@ def fake_runtime(service: FakeService, *, package_version: str = VERSIONS["packa
 
     return SimpleNamespace(
         package_version=package_version,
-        build_local_user_service=build_local_user_service,
+        build_embedded_service=build_embedded_service,
         describe_request=describe_request,
         Settings=FakeSettings,
         VerifiedPrincipal=FakePrincipal,
@@ -779,6 +782,7 @@ class LocalMcpGatewayTests(GatewayFixture):
             request_locale="zh-CN",
         )
         self.assertEqual(gateway.runtime_status()["version"], "0.1.0")
+        self.assertEqual(gateway.runtime_status()["runtime_profile"], "embedded")
         self.assertEqual(
             service.settings.spot_base_url,
             "https://stg-spotpro-openapi.weex.tech",
@@ -908,7 +912,7 @@ class LocalMcpGatewayTests(GatewayFixture):
                 self.credential_loads.clear()
                 service.calls.clear()
                 with (
-                    mock.patch.object(gateway._runtime, "build_local_user_service", return_value=service) as build_service,
+                    mock.patch.object(gateway._runtime, "build_embedded_service", return_value=service) as build_service,
                     mock.patch.object(service.secret_provider, "resolve") as resolve,
                 ):
                     with self.assertRaises(self.gateway_module.McpGatewayError) as caught:
@@ -1376,7 +1380,7 @@ class LocalMcpGatewayTests(GatewayFixture):
                 service.calls.clear()
                 service.reconcile_mutation = mock.Mock(return_value=SimpleNamespace(to_dict=lambda: payload))
                 with mock.patch.object(
-                    gateway._runtime, "build_local_user_service", return_value=service,
+                    gateway._runtime, "build_embedded_service", return_value=service,
                 ) as build_service:
                     with self.assertRaises(self.gateway_module.McpGatewayError) as caught:
                         gateway.reconcile_mutation(
@@ -1555,6 +1559,7 @@ class LocalMcpGatewayTests(GatewayFixture):
 
     def test_request_description_returns_fixed_wrapper_and_rejects_origin_drift(self) -> None:
         gateway, _service = self.make_gateway(trade_enabled=False)
+        gateway._runtime.describe_request = mock.Mock(wraps=gateway._runtime.describe_request)
         wrapped = self.gateway_module.describe_local_mcp_request(
             name="account_get_balance",
             arguments={"market": "spot"},
@@ -1565,6 +1570,7 @@ class LocalMcpGatewayTests(GatewayFixture):
             runtime_loader=lambda _expected: gateway._runtime,
             mapping_loader=lambda: gateway._mapping,
         )
+        self.assertEqual(gateway._runtime.describe_request.call_args.kwargs.get("runtime_profile"), "embedded")
         self.assertEqual(set(wrapped), {"structured_content", "is_error", "transport_meta"})
         self.assertFalse(wrapped["is_error"])
         self.assertIsNone(wrapped["transport_meta"])
@@ -1733,7 +1739,7 @@ class LocalMcpGatewayTests(GatewayFixture):
             mock.patch.object(module, "_import_runtime_module") as importer,
         ):
             modules = {
-                "weex_mcp.local": SimpleNamespace(build_local_user_service=object(), describe_request=object()),
+                "weex_mcp.local": SimpleNamespace(build_embedded_service=object(), describe_request=object()),
                 "weex_mcp.settings": SimpleNamespace(Settings=object()),
                 "weex_mcp.service": SimpleNamespace(build_default_service=object()),
                 "weex_mcp.invocation_context": SimpleNamespace(
@@ -1755,6 +1761,7 @@ class LocalMcpGatewayTests(GatewayFixture):
             runtime.AuthenticatedInvocationContext,
             modules["weex_mcp.invocation_context"].AuthenticatedInvocationContext,
         )
+        self.assertIs(runtime.build_embedded_service, modules["weex_mcp.local"].build_embedded_service)
         imported = {call.args[1] for call in importer.call_args_list}
         self.assertNotIn("weex_mcp.tenant_context", imported)
 

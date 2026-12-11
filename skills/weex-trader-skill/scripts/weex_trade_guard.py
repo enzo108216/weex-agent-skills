@@ -459,9 +459,7 @@ def _validate_official_order_semantics(
         time_in_force = str(order.get("timeInForce") or "").upper()
         if not time_in_force:
             return reason("timeInForce is required for LIMIT orders")
-        allowed = ["GTC", "IOC", "FOK"]
-        if operation["module"] == "FUTURES":
-            allowed.append("POST_ONLY")
+        allowed = ["GTC", "IOC", "FOK", "POST_ONLY"]
         if time_in_force not in allowed:
             return reason(f"timeInForce must be one of {', '.join(allowed)} for {operation['module']} LIMIT orders")
     return []

@@ -2199,7 +2199,8 @@ def execute_query(
             elif response_environment in PARTNER_ENVIRONMENTS and resolved_environment is None:
                 resolved_environment = str(response_environment)
             if environment_error is None and (
-                plan.get("expected_environment") is not None
+                not allows_unresolved_environment
+                and plan.get("expected_environment") is not None
                 and response_environment != plan.get("expected_environment")
             ):
                 environment_error = {

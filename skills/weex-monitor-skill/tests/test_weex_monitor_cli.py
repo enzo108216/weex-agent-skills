@@ -208,6 +208,49 @@ class MonitorTaskTests(unittest.TestCase):
         self.assertFalse(result["triggered"], result)
         self.assertEqual(result["reason"], "pnl_not_found")
 
+    def test_nonfinite_position_pnl_is_non_executable(self) -> None:
+        task = self._account_bound_direction_monitor()
+        position = {"symbol": task["symbol"], "side": task["position_side"], "quantity": "0.01"}
+        for pnls in (("NaN",), ("Infinity",), ("-Infinity",), ("Infinity", "-Infinity")):
+            with self.subTest(pnls=pnls):
+                result = monitor.evaluate_monitor_task(task, [{**position, "unrealized_pnl": pnl} for pnl in pnls])
+                self.assertFalse(result["triggered"])
+                self.assertEqual(result["reason"], "pnl_not_found")
+                self.assertNotIn("close_order", result)
+        self.assertTrue(monitor.evaluate_monitor_task(task, [{**position, "unrealized_pnl": "5"}])["triggered"])
+
+    def test_nonfinite_available_quantity_blocks_a_full_position_close(self) -> None:
+        task = self._account_bound_direction_monitor()
+        row = {"symbol": task["symbol"], "side": task["position_side"], "quantity": "1", "unrealized_pnl": "20"}
+        for positions in ([row], [row, dict(row)]):
+            for quantity in ("Infinity", "NaN", "-Infinity"):
+                with self.subTest(members=len(positions), quantity=quantity):
+                    invalid = [{**positions[0], "available_quantity": quantity}, *positions[1:]]
+                    result = monitor.evaluate_monitor_task(task, invalid)
+                    self.assertFalse(result["triggered"])
+                    self.assertEqual(result["reason"], "insufficient_close_quantity")
+
+    def test_nonfinite_matched_quantity_blocks_the_position_bucket(self) -> None:
+        task = self._account_bound_direction_monitor()
+        position = {"symbol": task["symbol"], "side": task["position_side"],
+                    "quantity": "0.01", "unrealized_pnl": "5"}
+        for size in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(size=size):
+                result = monitor.evaluate_monitor_task(task, [position, {**position, "quantity": size}])
+                self.assertFalse(result["triggered"])
+                self.assertNotIn("close_order", result)
+
+    def test_nonfinite_available_quantity_in_aggregated_baseline_cannot_be_ignored(self) -> None:
+        task = self._account_bound_direction_monitor(task_type="order_baseline_pnl_monitor")
+        position = {"symbol": task["symbol"], "side": task["position_side"], "quantity": "0.01",
+                    "mark_price": "100000"}
+        result = monitor.evaluate_monitor_task(task, [
+            {**position, "available_quantity": "Infinity"}, {**position, "available_quantity": "-Infinity"},
+        ])
+        self.assertFalse(result["triggered"])
+        self.assertEqual(result["reason"], "insufficient_close_quantity")
+        self.assertNotIn("close_order", result)
+
     def _prepare_and_confirm(
         self,
         task_json: dict[str, object],
@@ -456,6 +499,24 @@ class MonitorTaskTests(unittest.TestCase):
         self.assertFalse(result["triggered"])
         self.assertEqual(result["reason"], "price_not_found")
         self.assertNotIn("close_order", result)
+
+    def test_nonfinite_baseline_current_price_is_non_executable(self) -> None:
+        task = self._account_bound_direction_monitor(task_type="order_baseline_pnl_monitor")
+        position = {"symbol": task["symbol"], "side": task["position_side"], "quantity": "0.01"}
+        for price in ("NaN", "Infinity", "-Infinity"):
+            for price_field in ("position", "market_snapshot", "member"):
+                with self.subTest(price=price, price_field=price_field):
+                    if price_field == "position":
+                        positions, payload = [{**position, "mark_price": price}], None
+                    elif price_field == "market_snapshot":
+                        positions, payload = [position], {"market_snapshot": {"current_price": price}}
+                    else:
+                        positions = [{**position, "mark_price": "100000"}, {**position, "mark_price": price}]
+                        payload = {"market_snapshot": {"current_price": "100000"}}
+                    result = monitor.evaluate_monitor_task(task, positions, account_payload=payload)
+                    self.assertFalse(result["triggered"])
+                    self.assertEqual(result["reason"], "price_not_found")
+                    self.assertNotIn("close_order", result)
 
     def test_price_threshold_condition_error_points_to_official_conditional_orders(self) -> None:
         task_json = {
@@ -2023,6 +2084,25 @@ class MonitorTaskTests(unittest.TestCase):
             ["task_confirmation_rendered", "task_confirmed", "dry_run_evaluated", "dry_run_triggered"],
         )
 
+    def test_dry_run_reports_carry_the_task_mode_before_and_after_trigger(self) -> None:
+        task = self._account_bound_direction_monitor()
+        position = {"symbol": task["symbol"], "side": task["position_side"], "quantity": "0.01"}
+        snapshots = [[{**position, "unrealized_pnl": "-100"}], [{**position, "unrealized_pnl": "100"}]]
+        for mode, label in (("demo", "模拟盘"), ("live", "真实盘")):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tempdir:
+                with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}):
+                    self._prepare_and_confirm({**task, "trading_mode": mode})
+                    loop = monitor.run_loop_dry_run(snapshots, iterations=2, now_ms=2000)
+                    eval_events = [event for event in monitor.load_events(task["task_id"])
+                                   if event["event_type"] == "dry_run_evaluated"]
+                results = [item["results"][0] for item in loop["iterations"]]
+                self.assertEqual([result["result"]["triggered"] for result in results], [False, True])
+                self.assertNotIn("live_delegate_plan", results[0])
+                self.assertEqual(len(eval_events), 2)
+                for result, event in zip(results, eval_events):
+                    self.assertTrue(result["thread_report"].startswith(f"当前交易环境： {label}\n"))
+                    self.assertEqual(event["payload"]["thread_report"], result["thread_report"])
+
     def test_trigger_result_builds_live_delegate_plan_without_submitting(self) -> None:
         task_json = {
             "task_id": "mon_delegate",
@@ -2608,6 +2688,32 @@ class MonitorTaskTests(unittest.TestCase):
         self.assertEqual(events[-1]["event_type"], "live_revalidation_failed")
         self.assertTrue(result["thread_report"].startswith("当前交易环境： 真实盘\n"))
 
+    def test_nonfinite_live_recheck_does_not_delegate_a_trade(self) -> None:
+        for kind, field, reason in (("position_pnl_monitor", "unrealized_pnl", "pnl_not_found"),
+                                    ("order_baseline_pnl_monitor", "mark_price", "price_not_found")):
+            task = self._account_bound_direction_monitor(task_type=kind)
+            position = {"symbol": task["symbol"], "side": task["position_side"], "quantity": "0.01",
+                        "unrealized_pnl": "100", "mark_price": "100000"}
+            for first_read_invalid in (False, True):
+                with self.subTest(kind=kind, first_read_invalid=first_read_invalid), tempfile.TemporaryDirectory() as tempdir:
+                    with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}):
+                        self._confirm_bound_account(task)
+                        good = {**MONITOR_ACCOUNT_RECEIPT, "positions": [position]}
+                        bad = {**MONITOR_ACCOUNT_RECEIPT, "positions": [{**position, field: "Infinity"}]}
+                        payloads = [bad] if first_read_invalid else [good, bad]
+
+                        def delegate(command):
+                            self.assertIn("collect-account-risk", command, "unexpected Trader write path")
+                            self.assertTrue(payloads, "unexpected extra account read")
+                            return payloads.pop(0)
+
+                        with mock.patch.object(monitor, "_run_json_command", side_effect=delegate):
+                            result, = monitor.run_live_once(confirm_live=True, now_ms=2000)
+                        self.assertEqual(payloads, [])
+                    self.assertEqual(result["status"], "active")
+                    self.assertEqual(result["result"]["reason"], reason)
+                    self.assertFalse(result["result"]["triggered"])
+
     def test_run_live_once_executes_triggered_pnl_close_through_trader_guard(self) -> None:
         task_json = {
             "task_id": "mon_pnl_live",
@@ -3004,6 +3110,37 @@ class MonitorTaskTests(unittest.TestCase):
         self.assertEqual(results[1]["result"]["reason"], "position_execution_already_claimed")
         self.assertEqual([task["status"] for task in tasks], ["completed", "review_required"])
         self.assertIn("live_execution_skipped", [event["event_type"] for event in duplicate_events])
+
+    def test_directional_close_ids_stay_stable_without_colliding_for_custom_tasks(self) -> None:
+        base_task = self._account_bound_direction_monitor()
+        ids = (
+            "same_task_prefix_for_twenty_characters_a", "same_task_prefix_for_twenty_characters_b",
+            "with-hyphen", "with_hyphen", "任务",
+        )
+        account = {**MONITOR_ACCOUNT_RECEIPT, "positions": [{
+            "symbol": base_task["symbol"], "side": base_task["position_side"],
+            "quantity": "0.01", "unrealized_pnl": "100",
+        }]}
+        client_ids = {}
+        with tempfile.TemporaryDirectory() as tempdir:
+            with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}):
+                for task_id in ids:
+                    self._confirm_bound_account({**base_task, "task_id": task_id})
+                    with mock.patch.object(monitor, "_run_json_command", side_effect=[
+                        account, account, {"intent_id": "intent-close", "risk_signature": "sig-close"},
+                        {"ok": True, "orderId": "1010"},
+                    ]) as runner:
+                        result, = monitor.run_live_once(confirm_live=True, task_id=task_id, now_ms=2000)
+                        self.assertEqual(result["status"], "completed")
+                        self.assertEqual(monitor.run_live_once(confirm_live=True, task_id=task_id, now_ms=2001), [])
+                    self.assertEqual(runner.call_count, 4)
+                    client_ids[task_id] = result["close_order"]["new_client_order_id"]
+                    self.assertEqual(monitor.load_events(task_id)[-1]["payload"]["close_order"]["new_client_order_id"],
+                                     client_ids[task_id])
+        self.assertEqual(client_ids["with_hyphen"], "monitor_with_hyphen")
+        self.assertEqual(len(set(client_ids.values())), len(ids))
+        for client_id in client_ids.values():
+            self.assertRegex(client_id, r"^[A-Za-z0-9_]{1,36}$")
 
     def test_confirm_and_run_live_loop_uses_duration_seconds_from_one_confirmation(self) -> None:
         task_json = {

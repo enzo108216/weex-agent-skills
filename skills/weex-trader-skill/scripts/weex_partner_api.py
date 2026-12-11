@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strict read-only WEEX Partner compatibility executor backed by Local MCP."""
+"""Strict read-only WEEX Partner compatibility executor backed by embedded MCP."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence
 from urllib import parse
 
 from weex_agent_state import (
+    MCP_RUNTIME_PROFILE,
     ensure_private_runtime_ready,
     project_mcp_status,
     refresh_agent_records,
@@ -271,7 +272,7 @@ def build_partner_preflight_envelope(
         or runtime["mcp"]["installed"] is not True
         or runtime["mcp"]["package_ok"] is not True
         or runtime["mcp"]["manifest_ok"] is not True
-        or runtime["mcp"]["runtime_profile"] != "local_user"
+        or runtime["mcp"]["runtime_profile"] != MCP_RUNTIME_PROFILE
         or runtime["mcp"]["trade_enabled"] is not False
         or runtime["mcp"]["action_required"] is not None
     ):

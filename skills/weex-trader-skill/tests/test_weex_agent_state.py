@@ -29,7 +29,7 @@ class AgentStateGuiRuntimeTests(unittest.TestCase):
             "expected_version": "0.3.0",
             "package_ok": True,
             "manifest_ok": True,
-            "runtime_profile": "local_user",
+            "runtime_profile": "embedded",
             "trade_enabled": True,
             "manifest_version": 2,
             "tool_contract_version": "2",
@@ -45,6 +45,7 @@ class AgentStateGuiRuntimeTests(unittest.TestCase):
         projected = agent_state.project_mcp_status(ready)
 
         self.assertTrue(projected["manifest_ok"])
+        self.assertEqual(projected["runtime_profile"], "embedded")
         self.assertIsNone(projected["action_required"])
         self.assertTrue(projected["private_read_ready"])
         self.assertFalse(projected["mutation_ready"])
@@ -113,7 +114,7 @@ class AgentStateGuiRuntimeTests(unittest.TestCase):
             "expected_version": "0.3.0",
             "package_ok": False,
             "manifest_ok": False,
-            "runtime_profile": "local_user",
+            "runtime_profile": "embedded",
             "trade_enabled": False,
             "manifest_version": 2,
             "tool_contract_version": "2",
@@ -176,7 +177,7 @@ class AgentStateGuiRuntimeTests(unittest.TestCase):
             "expected_version": "0.3.0",
             "package_ok": True,
             "manifest_ok": True,
-            "runtime_profile": "local_user",
+            "runtime_profile": "embedded",
             "trade_enabled": False,
             "manifest_version": 2,
             "tool_contract_version": "2",
@@ -249,7 +250,7 @@ class AgentStateGuiRuntimeTests(unittest.TestCase):
             "expected_version": "0.3.0",
             "package_ok": True,
             "manifest_ok": True,
-            "runtime_profile": "local_user",
+            "runtime_profile": "embedded",
             "trade_enabled": False,
             "manifest_version": 2,
             "tool_contract_version": "2",
@@ -264,6 +265,7 @@ class AgentStateGuiRuntimeTests(unittest.TestCase):
         malformed = (
             {"version": "AK_LEAK", "expected_version": "AK_LEAK"},
             {"tool_contract_version": "profile-a"},
+            {"runtime_profile": "local_user"},
             {"trade_enabled": "false"},
             {"action_required": "AK_LEAK"},
             {"action_required": "repair_mcp_runtime"},
@@ -286,7 +288,7 @@ class AgentStateGuiRuntimeTests(unittest.TestCase):
             "expected_version": "0.3.0",
             "package_ok": True,
             "manifest_ok": True,
-            "runtime_profile": "local_user",
+            "runtime_profile": "embedded",
             "trade_enabled": False,
             "manifest_version": 2,
             "tool_contract_version": "2",

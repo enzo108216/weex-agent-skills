@@ -49,7 +49,7 @@ BASE_URL_ENV_VARS = (
     "WEEX_CONTRACT_API_BASE",
     "WEEX_SPOT_API_BASE",
 )
-MCP_RUNTIME_PROFILE = "local_user"
+MCP_RUNTIME_PROFILE = "embedded"
 MCP_ACTIONS = frozenset(
     {
         "install_verified_mcp_candidate",

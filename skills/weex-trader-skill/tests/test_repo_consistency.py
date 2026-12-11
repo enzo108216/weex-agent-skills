@@ -319,7 +319,7 @@ class RepoConsistencyTests(unittest.TestCase):
         self.assertIn("references/manual-mutation-intent-v2.json", skill_text)
         self.assertIn("references/mcp-boundary-contract-v1.json", skill_text)
         self.assertIn("immutable historical and superseded evidence", skill_text)
-        self.assertIn("current unpublished Local candidate contract", skill_text)
+        self.assertIn("current unpublished `embedded` candidate contract", skill_text)
         self.assertIn("validate_mcp_boundary_contract.py", skill_text)
         self.assertIn("verify_mcp_boundary_pair.py", skill_text)
 

@@ -328,7 +328,7 @@ def prepare_replay_payload(
         "partial": partial,
         "degraded_reasons": degraded_reasons,
     }
-    for key in ("trading_mode", "environment", "account_scope"):
+    for key in ("trading_mode", "environment", "account_scope", "language", "locale"):
         value = _copy_top_level_value(payload, key)
         if value not in (None, ""):
             prepared[key] = value

@@ -37,6 +37,8 @@ VALID_POSITION_SIDES = {"LONG", "SHORT"}
 VALID_OPERATORS = {">", ">=", "<", "<="}
 VALID_CALLBACK_TYPES = {"current_thread"}
 VALID_MARKETS = {"futures"}
+_POSITION_PRICE_KEYS = ("mark_price", "markPrice", "last_price", "lastPrice", "current_price", "price")
+_AVAILABLE_QUANTITY_KEYS = ("available_quantity", "availableQuantity", "availableQty", "availQty", "available")
 DEFAULT_TRADING_MODE = "live"
 VALID_TRADING_MODES = {"live", "demo"}
 DEMO_EXECUTION_ALLOWED_DEGRADED_REASONS = {
@@ -309,9 +311,9 @@ def evaluate_pnl_task(task: dict[str, Any], positions: list[dict[str, Any]]) -> 
     if exact_close_error == SEPARATED_FIXED_QUANTITY_UNSUPPORTED:
         return {"triggered": False, "reason": exact_close_error, "execution_delegate": "weex-trader-skill"}
     pnl_raw = _first_present(target, ("unrealizePnl", "unrealizedPnl", "unrealized_pnl"))
-    if pnl_raw is None:
+    pnl_value = _finite_snapshot_decimal(pnl_raw, "unrealized_pnl")
+    if pnl_value is None:
         return {"triggered": False, "reason": "pnl_not_found", "execution_delegate": "weex-trader-skill"}
-    pnl_value = _decimal_from_any(pnl_raw, "unrealized_pnl")
     threshold = Decimal(normalized["condition"]["threshold"])
     operator = normalized["condition"]["operator"]
     matched = _compare(pnl_value, operator, threshold)
@@ -326,7 +328,7 @@ def evaluate_pnl_task(task: dict[str, Any], positions: list[dict[str, Any]]) -> 
 
     fixed_quantity = normalized["action"].get("quantity")
     quantity = fixed_quantity or _position_size(target)
-    if fixed_quantity and not _has_sufficient_close_quantity(target, fixed_quantity):
+    if not _has_sufficient_close_quantity(target, fixed_quantity):
         exact_close_error = "insufficient_close_quantity"
     if exact_close_error is not None:
         return {
@@ -384,7 +386,7 @@ def evaluate_order_baseline_pnl_task(
     if exact_close_error == SEPARATED_FIXED_QUANTITY_UNSUPPORTED:
         return {"triggered": False, "reason": exact_close_error, "execution_delegate": "weex-trader-skill"}
     current_price_raw = _current_price_for_position(target, account_payload)
-    if current_price_raw is None or str(current_price_raw).strip() == "":
+    if current_price_raw is None:
         return {
             "triggered": False,
             "reason": "price_not_found",
@@ -818,7 +820,7 @@ def run_once_dry_run(
                 result,
                 purpose="dry-run-trigger",
             )
-        output["thread_report"] = render_thread_report(output)
+        output["thread_report"] = render_thread_report({**output, "trading_mode": task["trading_mode"]})
         with _connect() as conn:
             _append_event(
                 conn,
@@ -1953,10 +1955,7 @@ def _position_snapshot_for_task(
         "leverage": _snapshot_value(_first_present(position, ("leverage",)), language=resolved_language),
         "margin_type": _snapshot_value(_first_present(position, ("margin_type", "marginType")), language=resolved_language),
         "available_quantity": _snapshot_value(
-            _first_present(
-                position,
-                ("available_quantity", "availableQuantity", "availableQty", "availQty", "available"),
-            ),
+            _first_present(position, _AVAILABLE_QUANTITY_KEYS),
             language=resolved_language,
         ),
         "liquidation_price": _snapshot_value(
@@ -1980,7 +1979,7 @@ def _position_snapshot_for_task(
         "confirmation_snapshot_time": _snapshot_time_label(snapshot_at_ms, language=resolved_language),
     }
     pnl_value = _first_present(position, ("unrealizePnl", "unrealizedPnl", "unrealized_pnl"))
-    if pnl_value is not None and str(pnl_value).strip() != "":
+    if _finite_snapshot_decimal(pnl_value, "unrealized_pnl") is not None:
         snapshot["unrealized_pnl"] = str(pnl_value).strip()
     condition_snapshot = _condition_snapshot_for_task(
         task,
@@ -2008,9 +2007,11 @@ def _condition_snapshot_for_task(
             position,
             ("unrealizePnl", "unrealizedPnl", "unrealized_pnl"),
         )
+        if _finite_snapshot_decimal(current_value, "unrealized_pnl") is None:
+            return None
     elif metric == "baseline_unrealized_pnl":
         current_price_raw = _current_price_for_position(position, account_payload)
-        if current_price_raw is None or str(current_price_raw).strip() == "":
+        if current_price_raw is None:
             current_value = None
         else:
             baseline = task["baseline"]
@@ -2046,16 +2047,13 @@ def _entry_price_for_position(position: dict[str, Any]) -> Any:
         ),
     )
     if direct_value is not None:
-        return direct_value
+        return direct_value if _finite_snapshot_decimal(direct_value, "entry_price") is not None else None
 
     open_value = _first_present(position, ("open_value", "openValue"))
     quantity_value = _first_present(position, ("size", "quantity", "qty"))
-    try:
-        opening_notional = _decimal_from_any(open_value, "position.open_value")
-        quantity = _decimal_from_any(quantity_value, "position.quantity")
-    except MonitorInputError:
-        return None
-    if quantity <= 0:
+    opening_notional = _finite_snapshot_decimal(open_value, "position.open_value")
+    quantity = _finite_snapshot_decimal(quantity_value, "position.quantity")
+    if opening_notional is None or quantity is None or quantity <= 0:
         return None
     return str(opening_notional / quantity)
 
@@ -2064,18 +2062,18 @@ def _current_price_for_position(
     position: dict[str, Any],
     account_payload: dict[str, Any] | None,
 ) -> Any:
-    position_value = _first_present(
-        position,
-        ("mark_price", "markPrice", "last_price", "lastPrice", "current_price", "price"),
-    )
+    position_value = _first_present(position, _POSITION_PRICE_KEYS)
     if position_value is not None:
-        return position_value
+        return position_value if _finite_snapshot_decimal(position_value, "current_price") is not None else None
+    if _has_invalid_member_value(position, _POSITION_PRICE_KEYS, "current_price"):
+        return None
     if not isinstance(account_payload, dict):
         return None
     market_snapshot = account_payload.get("market_snapshot")
     if not isinstance(market_snapshot, dict):
         return None
-    return _first_present(market_snapshot, ("current_price", "currentPrice", "markPrice", "lastPrice", "price"))
+    market_price = _first_present(market_snapshot, ("current_price", "currentPrice", "markPrice", "lastPrice", "price"))
+    return market_price if _finite_snapshot_decimal(market_price, "current_price") is not None else None
 
 
 def _account_available_balance(account_payload: dict[str, Any] | None) -> Any:
@@ -2155,8 +2153,10 @@ def _append_live_event(task_id: str, event_type: str, output: dict[str, Any], cr
 
 
 def _live_client_order_id(task_id: str) -> str:
-    normalized = "".join(ch if ch.isalnum() else "_" for ch in f"monitor_{task_id}")
-    return normalized[:36]
+    if re.fullmatch(r"[A-Za-z0-9_]{1,28}", task_id):
+        return f"monitor_{task_id}"
+    # Keep a separate namespace from existing readable IDs within WEEX's 36-character limit.
+    return "monh_" + hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:31]
 
 
 def render_live_thread_report(
@@ -3087,21 +3087,18 @@ def _baseline_pnl_snapshot_value(
     *,
     language: str = "zh",
 ) -> str:
-    current_price = position_snapshot.get("current_price")
-    if current_price in (None, "", "未返回", "not returned"):
+    current_price = _finite_snapshot_decimal(position_snapshot.get("current_price"), "current_price")
+    if current_price is None:
         return _missing_value_label(language)
-    try:
-        baseline = task["baseline"]
-        return str(
-            _baseline_unrealized_pnl(
-                position_side=task["position_side"],
-                entry_price=Decimal(baseline["entry_price"]),
-                current_price=_decimal_from_any(current_price, "current_price"),
-                quantity=Decimal(baseline["quantity"]),
-            )
+    baseline = task["baseline"]
+    return str(
+        _baseline_unrealized_pnl(
+            position_side=task["position_side"],
+            entry_price=Decimal(baseline["entry_price"]),
+            current_price=current_price,
+            quantity=Decimal(baseline["quantity"]),
         )
-    except MonitorInputError:
-        return _missing_value_label(language)
+    )
 
 
 def _prorated_pnl_value(
@@ -3190,6 +3187,14 @@ def _decimal_from_any(value: Any, field_name: str) -> Decimal:
         raise MonitorInputError(f"{field_name} must be numeric") from exc
 
 
+def _finite_snapshot_decimal(value: Any, field_name: str) -> Decimal | None:
+    try:
+        number = _decimal_from_any(value, field_name)
+    except MonitorInputError:
+        return None
+    return number if number.is_finite() else None
+
+
 def _new_task_id() -> str:
     return f"mon_{uuid.uuid4().hex[:24]}"
 
@@ -3239,11 +3244,13 @@ def _matching_positions(task: dict[str, Any], positions: list[dict[str, Any]]) -
         if symbol != task["symbol"] or side != task["position_side"]:
             continue
         try:
-            if _decimal_from_any(_position_size(position), "position.size") <= 0:
-                continue
+            size = Decimal(_position_size(position))
         except MonitorInputError:
             continue
-        matches.append(position)
+        if not size.is_finite():
+            return []
+        if size > 0:
+            matches.append(position)
     return matches
 
 
@@ -3352,7 +3359,7 @@ def _aggregate_position_bucket(positions: list[dict[str, Any]]) -> dict[str, Any
         aggregate,
         "available_quantity",
         positions,
-        ("available_quantity", "availableQuantity", "availableQty", "availQty", "available"),
+        _AVAILABLE_QUANTITY_KEYS,
     )
     _set_aggregate_sum(aggregate, "open_value", positions, ("open_value", "openValue"))
     _set_aggregate_sum(aggregate, "notional", positions, ("notional", "positionValue"))
@@ -3369,7 +3376,7 @@ def _aggregate_position_bucket(positions: list[dict[str, Any]]) -> dict[str, Any
         aggregate["entry_price"] = str(weighted_total / total_quantity)
 
     for output_key, aliases in (
-        ("mark_price", ("mark_price", "markPrice", "last_price", "lastPrice", "current_price", "price")),
+        ("mark_price", _POSITION_PRICE_KEYS),
         ("leverage", ("leverage",)),
         ("margin_type", ("margin_type", "marginType")),
         ("position_mode", ("position_mode", "positionMode", "separatedMode")),
@@ -3394,12 +3401,25 @@ def _set_aggregate_sum(
     positions: list[dict[str, Any]],
     aliases: tuple[str, ...],
 ) -> None:
-    values = [_first_present(position, aliases) for position in positions]
-    if not all(value is not None and str(value).strip() != "" for value in values):
-        return
-    aggregate[output_key] = str(
-        sum((_decimal_from_any(value, output_key) for value in values), Decimal("0"))
-    )
+    values = []
+    for position in positions:
+        number = _finite_snapshot_decimal(_first_present(position, aliases), output_key)
+        if number is None:
+            return
+        values.append(number)
+    aggregate[output_key] = str(sum(values, Decimal("0")))
+
+
+def _has_invalid_member_value(position: dict[str, Any], aliases: tuple[str, ...], field_name: str) -> bool:
+    members = position.get("members")
+    if not isinstance(members, list):
+        return False
+    for member in members:
+        if isinstance(member, dict):
+            value = _first_present(member, aliases)
+            if value is not None and _finite_snapshot_decimal(value, field_name) is None:
+                return True
+    return False
 
 
 def _common_position_value(positions: list[dict[str, Any]], aliases: tuple[str, ...]) -> Any:
@@ -3426,20 +3446,14 @@ def _position_size(position: dict[str, Any]) -> str:
     return str(value)
 
 
-def _has_sufficient_close_quantity(position: dict[str, Any], quantity: str) -> bool:
-    required = Decimal(quantity)
-    available = _first_present(
-        position, ("available_quantity", "availableQuantity", "availableQty", "availQty", "available")
-    )
-    if required > Decimal(_position_size(position)):
+def _has_sufficient_close_quantity(position: dict[str, Any], quantity: str | None) -> bool:
+    if quantity is not None and Decimal(quantity) > Decimal(_position_size(position)):
         return False
+    available = _first_present(position, _AVAILABLE_QUANTITY_KEYS)
     if available is None:
-        return True
-    try:
-        available_quantity = _decimal_from_any(available, "available_quantity")
-    except MonitorInputError:
-        return False
-    return available_quantity.is_finite() and required <= available_quantity
+        return not _has_invalid_member_value(position, _AVAILABLE_QUANTITY_KEYS, "available_quantity")
+    available_quantity = _finite_snapshot_decimal(available, "available_quantity")
+    return available_quantity is not None and (quantity is None or Decimal(quantity) <= available_quantity)
 
 
 def _close_order_side(position_side: str) -> str:

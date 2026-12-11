@@ -2511,11 +2511,65 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
         self.assertEqual(result["error"]["code"], "invalid_partner_origin")
         self.assertIsNone(result["environment"])
 
+    def test_expected_environment_preserves_local_profile_error_before_resolution(self) -> None:
+        partner = self.require_partner()
+        executor = mock.Mock(return_value={
+            "ok": False,
+            "environment": None,
+            "error": {"category": "profile_vault", "code": "profile_unavailable"},
+        })
+
+        result = partner.execute_query(
+            {
+                "operation": "list-referral-uids",
+                "profile": "main",
+                "expected_environment": "partner_test",
+                "scope": {"mode": "all", "all_confirmed": True},
+                "result_mode": "complete_list",
+            },
+            executor=executor,
+            now=datetime(2026, 7, 15, tzinfo=timezone.utc),
+        )
+
+        executor.assert_called_once()
+        self.assertEqual(executor.call_args.args[0]["expected_environment"], "partner_test")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["category"], "profile_vault")
+        self.assertEqual(result["error"]["code"], "profile_unavailable")
+        self.assertIsNone(result["environment"])
+        self.assertEqual(result["records"], [])
+
+    def test_expected_environment_rejects_records_from_mismatched_environment(self) -> None:
+        partner = self.require_partner()
+
+        result = partner.execute_query(
+            {
+                "operation": "list-referral-uids",
+                "profile": "main",
+                "expected_environment": "partner_test",
+                "scope": {"mode": "all", "all_confirmed": True},
+                "result_mode": "complete_list",
+            },
+            executor=lambda _request: {
+                "ok": True,
+                "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
+                "profile": {"resolved_profile_id": "profile-a", "name": "main"},
+                "data": {"records": [{"uid": "10001"}], "current": 1, "pages": 1, "total": 1},
+            },
+            now=datetime(2026, 7, 15, tzinfo=timezone.utc),
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "expected_partner_environment_mismatch")
+        self.assertEqual(result["records"], [])
+
     def test_continuation_preserves_local_pre_rest_error_without_environment(self) -> None:
         partner = self.require_partner()
         base_request = {
             "operation": "list-referral-uids",
             "profile": "main",
+            "expected_environment": "partner_production",
             "scope": {"mode": "all", "all_confirmed": True},
             "time_range": None,
             "filters": {},

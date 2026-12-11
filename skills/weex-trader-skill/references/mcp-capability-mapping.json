@@ -12,53 +12,54 @@
     "package_version": "0.1.0",
     "tool_contract_version": "2",
     "manifest_version": 2,
-    "source_commit": "350ab932a8279b9debbcb9ef2015d4eff82d10e3",
+    "source_commit": "ea0458fa9e7995d27bc2359f02d13daec92b9855",
     "publication_status": "unpublished",
     "distribution_sha256": {
-      "wheel": "fa11f581bb86bace0eb5c2716b35f0e2dc9e2f666a6ff1f9010db4eb34e13298",
-      "sdist": "d13865d6f9cb6dfb42b57a68acc1630222da5b8851b6007cce5f21c5ab490fe0"
+      "wheel": "16ac03670257c61632b6db191f5f945bdc6bee3c34a053249e0939b04d26d4f4",
+      "sdist": "6aeb64be1a7443e6cef6c3e7e74b0c5de8f403a4a1f12e6629150ad5f15454e1"
     },
     "installed_files_sha256": {
-      "weex_mcp-0.1.0.dist-info/METADATA": "830d7897e8df9d00fcb9ffcbdb8b37e06389f553aa443e30fe0f3725e795a57a",
+      "weex_mcp-0.1.0.dist-info/METADATA": "bebd487dae6cdc3a6c8d7d907da28b5b04b8207611759265f339c373aed87980",
       "weex_mcp-0.1.0.dist-info/WHEEL": "98e75747d0b7c0c568bfb71263c3d8f970b3a374a6996087bc642be5cb09a1aa",
       "weex_mcp-0.1.0.dist-info/entry_points.txt": "8ef25d8ec863de94bf6faad751fa91b76b49f21557ef313b4e97e9ad319ad33e",
       "weex_mcp/__init__.py": "fab23a6f0f8fc27f8ace462ba329ceddb4038172a0d37834259bb48a70b1c56e",
       "weex_mcp/__main__.py": "a0553febad8d7fbc0045285b4c15b92b9c0fa89470518c9acbb9f1ea5faeb657",
       "weex_mcp/_version.py": "f94613a4af2546ecdcc3d0445a47411f22624bfbe3be0d0fd3a5a8db1b3efaeb",
       "weex_mcp/adapters/__init__.py": "171416c7190768cc65ee451f4af72fa6119a2bcf2ca224ea8d3653dfb4c28a90",
-      "weex_mcp/adapters/account.py": "2d884827f2b8e6952f33e6713205701714a7d86c1901dab0fb74273a32a6064b",
-      "weex_mcp/adapters/broker_oauth.py": "263f0fb0958b6ed69eb6de463c27856235f72bb699f18b7add31adbe6a6af418",
-      "weex_mcp/adapters/market.py": "711ae452b18c202ce1fafb7d02445112d4b7acfc5beaf10c5f084b9d3351e86b",
-      "weex_mcp/adapters/partner.py": "2c5751b876af9c6e292f3d389dc55500b4e2b5549714b1b76f86c2ce4ed6b647",
-      "weex_mcp/adapters/rest_errors.py": "7ec7404eb29cda2d8539180575b64de9a92697bb7f8da1e78ce95f6425772a2a",
+      "weex_mcp/adapters/account.py": "525c80ce1dbc1f83d1e4eac9ecde2d7af02aa084d53fb284c64d17efed07c0e9",
+      "weex_mcp/adapters/broker_oauth.py": "bae9c3e423bc3ef58b44d6015b076aa0c71272196c73ddd73701bc013715b305",
+      "weex_mcp/adapters/market.py": "ab4d34396f034f1a7a4ce5ef3db0f19fe84cde07600aafededfe386fdd796695",
+      "weex_mcp/adapters/partner.py": "9aaa1faa83bcce42c26ca09e0c643d3a1693c3416aaffb4e9fb68c1ed14a260c",
+      "weex_mcp/adapters/rest_errors.py": "58cee0931a29fa4532152ce71d0c3c842bb5d3a483b3c00bb944ba6ccefe7098",
       "weex_mcp/adapters/trade_guard.py": "7a56d0522e976f9d35e68b8aff7980f6648a0075063a428586abd12fdad51913",
-      "weex_mcp/adapters/trade_rest.py": "25f664eefe3d8f1b765087bddf5a72a042901712be495d8d22565d3a4e49e770",
-      "weex_mcp/asgi_app.py": "2bb4ceee68494b97bb5f6761ae4a7c270741d165f0591040b62de52b4ff8b2fa",
+      "weex_mcp/adapters/trade_rest.py": "8519810bde30ae4e41ef911d817086f69bb7cb949bc8fef6fb2980cafc70ac30",
+      "weex_mcp/asgi_app.py": "ea69b0f1d0630072079269d0982bd41b21c0707e8c31ce0c20b962027f1d6b6d",
       "weex_mcp/audit.py": "a84645aa393ea8d38aa118401d2d0a3daa764104df2465441d4c308ce547b033",
-      "weex_mcp/broker.py": "a96a4161121b45a02b68b3220a13703105d57dc4674d420a6909ea23ca96bcd0",
-      "weex_mcp/cloud.py": "277b3d3c343a751b88b3d94d9c11ef430b0911451d73c732587c82996c72d20d",
-      "weex_mcp/compatibility.py": "3f5f8b49fa0a1888c9c1dce840f398b6c0686c93012a3e90e8e060830004f3ea",
+      "weex_mcp/broker.py": "55c87b781ca2e48c99e97a6eb20435b66b7257183b504014afeb80f0ae131b12",
+      "weex_mcp/cloud.py": "ec53b9535a3ca2c8537f33b624fe8769c13a0494db346ab9367bd48b6a057032",
+      "weex_mcp/compatibility.py": "58ae032c664764bd5de098ffbea7e8d8b2caadb87710a372479fd585a6405379",
       "weex_mcp/execution_authorization.py": "92e597bd4edee6ac2362dd60ee1c1692d3d384dcc473131c64b0e98155c4c253",
       "weex_mcp/http_app.py": "7fa57e17ca4489f43884ffeda022af69eb2dbe9d395e9b4e695b0df25c0a186d",
       "weex_mcp/invocation_context.py": "d54d9b106c632480233cb700d6370b2ae0ea82f123e4a182ce1ed8ae93aeecbf",
-      "weex_mcp/local.py": "dd4d37c533fef1d50236bb5365ed1f8fcef16c17bf987fc915a9ff5c002b4fc0",
+      "weex_mcp/local.py": "32f0b681342dfefea5657f97515634a1c5b9dbcfb2f2df1ab3e4f75c68d57753",
       "weex_mcp/protocol.py": "5079ced66355d5dd0d802233bf19eec65947cd274b5758655490ec8564d11f27",
       "weex_mcp/reconciliation.py": "ea82942d328770ab1bde23d1dc1216c5025ad47eec82c3fa8593407f9391f65c",
-      "weex_mcp/request_description.py": "e86fb6e30f3f906fc5c87cfe3fc1895d5d8b4d4dbf715506cf1926a056831df4",
-      "weex_mcp/response.py": "00f65e4b80723b1ccf9f4255978ee75ba5e05c7b5353b969ef58776578b5d24a",
+      "weex_mcp/request_description.py": "cbf007c70e4496e37d1f4eedb93358ca220c3b5998f08e70e16c00118e220afd",
+      "weex_mcp/response.py": "fbe091968dcb75a9f66a1bc8255ca79047128d7bb18e20d514869574c0ebbf3c",
       "weex_mcp/schema_validation.py": "8e3a48484cdc790518a5dcf69ce9b258e22a2a69120db7387f009b3421057f6d",
       "weex_mcp/secret_provider.py": "15ce2cc7fbd49e8f7b0d370542b7b943201598c3cf1eaf1044e7292720579f85",
       "weex_mcp/server.py": "b3b90bdc96132a7ae48bcd00d6bfd8e11ecd852d35c32eb0e5fb07d22bedd45b",
-      "weex_mcp/service.py": "a34ce780f4436b4b7426e8afb1a7cb5de91898f67b1a0c2b541de24364baf1a9",
+      "weex_mcp/service.py": "df7cdea1ef0a9510e704f99ab23e32bf5c67263ff22fe9c14fc471bab2b2f233",
       "weex_mcp/settings.py": "646d94b965b75116f775615826b6e029fd2dcfa149f83a32e9a65568ca45574f",
-      "weex_mcp/stdio_server.py": "3b6383fc8e240ab05ae2652a538b244f580290ee847a7e120fa66a633c8603ea",
-      "weex_mcp/tool_registry.py": "e844bc2703a3ddb0f7e82134406a23c89f9f079e4e6954e106ea251a27145e14",
+      "weex_mcp/standalone.py": "957068b0c931ade18d801b178c8d87782e2609ddb17de40f80dcef6a96622e9a",
+      "weex_mcp/stdio_server.py": "cfbece202596cfae612d4f48ad5fc49eea1323a6ce1264d0240bb5a6141605d9",
+      "weex_mcp/tool_registry.py": "fdf8fb53e8cf1b7f9b8e34e3cef5195f7f3e348d5a4054ee5485d9c43a723657",
       "weex_mcp/tools/__init__.py": "e62ea4c283f2e39d43873fa4552d32630d109f236c61282f4494871bba20bb4f",
       "weex_mcp/tools/account.py": "e313e195f6a82fc112f95392eafbddb083c97fd29b1ebb5bc2c77cc61c8aa1e7",
       "weex_mcp/tools/broker_oauth.py": "f7f7903500b2a3b2b180974c6586a94d13e70ec1af8b26b23a3d45ca18c1c3a5",
       "weex_mcp/tools/market.py": "ce8b5eb7c1c7f0f091a4232258a75281dcd1fcaa258c3b8591cfa302973c6f1c",
       "weex_mcp/tools/partner.py": "6896f56f33a27bbe803ce42895a44d785ec6aced5ac5b75e63781ef31b9b358e",
-      "weex_mcp/tools/trade.py": "c09495cd8dcc36c8b387a4a8f569e1d1b1368f38ddc2a82619f1454671417f2f",
+      "weex_mcp/tools/trade.py": "a6360fbb36d37f892a77942fe1a06ebe787dde98d08fe3e589ccf9c379ec45e1",
       "weex_mcp/trade_execution.py": "2d95f85d383904a1209a702d9d62ce77b74253534057c7c658219b035816eb34"
     },
     "versions": {
@@ -83,22 +84,22 @@
     },
     "compatibility_profiles": [
       {
-        "runtime_profile": "local_user",
+        "runtime_profile": "embedded",
         "trade_enabled": false,
         "tool_count": 31,
         "tool_set_digest": "sha256:5243852221e5444f54531937befec646116795794cf6875ba3166cddd5b424e6",
-        "schema_digest": "sha256:98ce9589e75bef95006754175b3a702f3c8bc3d6dbf1b9f3b6c222ff3254ad05",
-        "manifest_digest": "sha256:e42ed1b1498cc7eb7367299062c1f18770248b8ca8410d3aed6811f53777c9a3",
-        "boundary_static_manifest_digest": "sha256:e1d7cbc75115f61059bf2d3023ed9f723147e0a7b07d0c6ddf9815743b1048df"
+        "schema_digest": "sha256:08af81a77f72176c01eb05cbc700583daae87498a0b49f30af8642961167c251",
+        "manifest_digest": "sha256:572a3b76f483edcf22dc9b04e89b2d9684023e5295bc5b7a5c7c79bacf898d45",
+        "boundary_static_manifest_digest": "sha256:91f7dacb1b3e7a1cdb39a5d21c8eed29324c3a35052cbed2319d37f8ac76ad44"
       },
       {
-        "runtime_profile": "local_user",
+        "runtime_profile": "embedded",
         "trade_enabled": true,
         "tool_count": 45,
         "tool_set_digest": "sha256:246242baa02e371244c55fa3bb94747f2df3222d189796b29a1ec0280c4f2b59",
-        "schema_digest": "sha256:9f9bebcb4da1ae212624628bc3fe0598fec5d1249727381093d72d038d4618ae",
-        "manifest_digest": "sha256:42c80c4efdfcf83145b24abbaea2385610e4ccccc2c6d4c616f0138053b57de9",
-        "boundary_static_manifest_digest": "sha256:ffead70b88a66918989bf22bd805329a53c63702fcc1ca8a12288a15719c6b51"
+        "schema_digest": "sha256:b37138347e9d82c96b796e6e0d4086e53ab78d171d170878fcd6523ef566e7da",
+        "manifest_digest": "sha256:5d4a0a397774e62aa2aef2430bdc00461de07f27a6ee9cb09b388dc4ac86cc11",
+        "boundary_static_manifest_digest": "sha256:60a87c18f7ab9a7eaba012f89888dfb76e020bbd6d4b383c36e938a428f56bca"
       }
     ]
   },
@@ -211,7 +212,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -275,7 +276,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -317,7 +318,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -359,7 +360,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -401,7 +402,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -451,7 +452,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -544,7 +545,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -594,7 +595,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -648,7 +649,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -706,7 +707,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -782,7 +783,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -828,7 +829,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -877,7 +878,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -926,7 +927,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -976,7 +977,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -1031,7 +1032,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -1099,7 +1100,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -1179,7 +1180,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -1241,7 +1242,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -1302,7 +1303,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -1364,7 +1365,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -1413,7 +1414,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -1468,7 +1469,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -1509,7 +1510,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -1568,7 +1569,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -1617,7 +1618,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -1699,7 +1700,7 @@
         "variant": "read",
         "fixed_arguments": {},
         "hosts": [
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -1773,7 +1774,7 @@
         "variant": "read",
         "fixed_arguments": {},
         "hosts": [
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -1847,7 +1848,7 @@
         "variant": "read",
         "fixed_arguments": {},
         "hosts": [
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -1909,7 +1910,7 @@
         "variant": "read",
         "fixed_arguments": {},
         "hosts": [
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -1972,7 +1973,7 @@
         "variant": "read",
         "fixed_arguments": {},
         "hosts": [
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -2052,7 +2053,7 @@
         "variant": "read",
         "fixed_arguments": {},
         "hosts": [
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -2103,7 +2104,7 @@
         "variant": "read",
         "fixed_arguments": {},
         "hosts": [
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -2149,7 +2150,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -2191,7 +2192,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -2266,7 +2267,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -2383,7 +2384,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -2425,7 +2426,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -2500,7 +2501,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -2581,7 +2582,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -2655,7 +2656,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -2697,7 +2698,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -2739,7 +2740,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -2800,7 +2801,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -2845,7 +2846,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -2890,7 +2891,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -2949,7 +2950,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -3004,7 +3005,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -3059,7 +3060,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -3114,7 +3115,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -3169,7 +3170,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -3228,7 +3229,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "NONE"
       },
@@ -3287,7 +3288,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -3382,7 +3383,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -3439,7 +3440,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -3492,7 +3493,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -3573,7 +3574,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -3630,7 +3631,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -3717,7 +3718,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -3791,7 +3792,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -3842,7 +3843,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -3917,7 +3918,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -3975,7 +3976,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -4033,7 +4034,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -4090,7 +4091,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -4148,7 +4149,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -4199,7 +4200,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -4262,7 +4263,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -4343,7 +4344,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -4418,7 +4419,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -4487,7 +4488,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -4562,7 +4563,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -4613,7 +4614,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -4687,7 +4688,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "USER_DATA"
       },
@@ -4757,7 +4758,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -4874,7 +4875,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -4990,7 +4991,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -5107,7 +5108,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },
@@ -5206,7 +5207,7 @@
         "hosts": [
           "generic",
           "broker_server",
-          "local_user"
+          "embedded"
         ],
         "permission": "TRADE"
       },

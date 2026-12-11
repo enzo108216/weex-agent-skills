@@ -7979,13 +7979,63 @@ class AutoTradeGuardIntegrationTests(unittest.TestCase):
         )
         risk_provider.assert_not_called()
 
+    def test_spot_auto_post_only_limit_single_and_batch_preserve_time_in_force(self) -> None:
+        import weex_trade_guard as trade_guard
+
+        order = {
+            "symbol": "BTCUSDT", "side": "BUY", "type": "LIMIT",
+            "timeInForce": "POST_ONLY", "quantity": "1", "price": "10",
+        }
+        for operation_key, num_orders in (("spot.order.place_order", 1), ("spot.order.bulk_order", 2)):
+            with self.subTest(operation_key=operation_key), tempfile.TemporaryDirectory() as tempdir:
+                state, strategy, authorization, now = self._authorized_state(load_state_module(), Path(tempdir))
+
+                def accept(_operation, legs, _delegation):
+                    return [
+                        {
+                            "clientOrderId": leg["order"]["newClientOrderId"],
+                            "status": "ACCEPTED",
+                            "weex_order_id": str(1001 + index),
+                        }
+                        for index, leg in enumerate(legs)
+                    ]
+
+                submitter = Mock(side_effect=accept)
+                result = trade_guard.submit_authorized_order(
+                    state=state,
+                    operation_key=operation_key,
+                    strategy_id=strategy["strategy_id"],
+                    authorization_id=authorization["authorization_id"],
+                    idempotency_key="spot-post-only",
+                    orders=[dict(order) for _ in range(num_orders)],
+                    risk_payload_provider=lambda _: {
+                        "partial": False, "degraded_reasons": [], "constraints": [],
+                        "account_snapshot": complete_spot_account_snapshot(),
+                    },
+                    risk_evaluator=lambda _: {"alerts": []},
+                    facts_provider=lambda _: {
+                        "timestamp_ms": 1_700_000_000_000, "symbol": complete_spot_symbol_facts(),
+                    },
+                    submitter=submitter,
+                    confirm_live=True,
+                    now=now,
+                    now_ms=1_700_000_000_000,
+                )
+
+                self.assertEqual(result["status"], "ACCEPTED")
+                submitter.assert_called_once()
+                self.assertEqual(
+                    [leg["order"]["timeInForce"] for leg in submitter.call_args.args[1]],
+                    ["POST_ONLY"] * num_orders,
+                )
+
     def test_spot_auto_limit_reports_unsupported_time_in_force_before_any_provider(self) -> None:
         import weex_trade_guard as trade_guard
 
         order = {"symbol": "BTCUSDT", "side": "BUY", "type": "LIMIT", "quantity": "1", "price": "10"}
         for operation_key, orders in (
-            ("spot.order.place_order", [dict(order, timeInForce="POST_ONLY")]),
-            ("spot.order.bulk_order", [dict(order, timeInForce="GTC"), dict(order, timeInForce="POST_ONLY")]),
+            ("spot.order.place_order", [dict(order, timeInForce="GTD")]),
+            ("spot.order.bulk_order", [dict(order, timeInForce="GTC"), dict(order, timeInForce="GTD")]),
         ):
             with self.subTest(operation_key=operation_key):
                 provider = Mock()
@@ -8005,7 +8055,7 @@ class AutoTradeGuardIntegrationTests(unittest.TestCase):
                 self.assertEqual(result["status"], "MANUAL_CONFIRMATION_REQUIRED")
                 self.assertEqual(
                     result["blocking_reasons"],
-                    [{"code": "HARD_CHECK_FAILED", "message": "timeInForce must be one of GTC, IOC, FOK for SPOT LIMIT orders"}],
+                    [{"code": "HARD_CHECK_FAILED", "message": "timeInForce must be one of GTC, IOC, FOK, POST_ONLY for SPOT LIMIT orders"}],
                 )
                 provider.assert_not_called()
 

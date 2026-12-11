@@ -65,10 +65,10 @@ LEGACY_ARGUMENTS = {
             }
         ],
     },
-    "spot.order.cancel_order": {"orderId": "1"},
+    "spot.order.cancel_order": {"orderId": "1", "origClientOrderId": "spot-1"},
     "spot.order.cancel_symbol_orders": {"symbol": "BTCUSDT"},
     "spot.order.history_orders": {"symbol": "BTCUSDT"},
-    "spot.order.order_details": {"orderId": "1"},
+    "spot.order.order_details": {"orderId": "1", "origClientOrderId": "spot-1"},
     "spot.order.place_order": {
         "symbol": "BTCUSDT",
         "side": "BUY",
@@ -347,7 +347,7 @@ class McpRequestDescriptionIntegrationTests(unittest.TestCase):
             self.assertEqual(error.exception.code, "demo_route_operation_unsupported")
         loads.assert_not_called()
 
-    def test_pinned_local_catalog_ignores_ambient_broker_serve_profile(self) -> None:
+    def test_pinned_embedded_catalog_ignores_ambient_broker_serve_profile(self) -> None:
         from weex_mcp_gateway import LocalMcpGateway, McpGatewayError
 
         if importlib.util.find_spec("weex_mcp") is None:
@@ -379,6 +379,7 @@ class McpRequestDescriptionIntegrationTests(unittest.TestCase):
                         binding_key_status_loader=lambda: binding_status,
                     )
                     tools = gateway._fresh_preflight()
+                    self.assertEqual(gateway.runtime_status()["runtime_profile"], "embedded")
                     self.assertEqual(len(tools), expected_count)
                     self.assertTrue(broker_tools.isdisjoint(tools))
                     for name in broker_tools:
@@ -443,6 +444,7 @@ class McpRequestDescriptionIntegrationTests(unittest.TestCase):
                     )
                 description = describe_request(
                     settings=Settings(trade_enabled=True), name=name, arguments=arguments,
+                    runtime_profile="embedded",
                 )
                 parsed = urlsplit(description["url"])
                 self.assertEqual(description["method"], entry["method"])
@@ -468,6 +470,11 @@ class McpRequestDescriptionIntegrationTests(unittest.TestCase):
         self.assertEqual(
             descriptions["spot.account.get_fund_bill_records"]["body"],
             {"pageIndex": 1, "pageSize": 10},
+        )
+        self.assertEqual(descriptions["spot.order.order_details"]["query"], {"orderId": "1"})
+        self.assertEqual(
+            descriptions["spot.order.cancel_order"]["query"],
+            {"orderId": "1", "origClientOrderId": "spot-1"},
         )
         self.assertEqual(
             descriptions["spot.tax.get_spot_account_record"]["body"],

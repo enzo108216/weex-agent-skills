@@ -223,6 +223,8 @@ Current convenience wrappers:
 
 For broader spot or futures cancel/query/history flows, use the allowlisted `call` compatibility command with the bundled endpoint catalogs and typed MCP mappings.
 
+For Spot transfer records (`spot.account.transfer_records`), `after` is the lower bound and `before` is the upper bound. Supply Unix milliseconds aligned to whole seconds (multiples of 1000). Trader rejects other values; dry-run describes seconds as strings using the downstream field names.
+
 ## Installing the verified MCP wheel
 
 Trader checks whether the installed MCP package matches the version and hashes pinned by the installed Skill. Preflight reports a missing or mismatched package without installing it. An older matching pair does not check for newer releases.
@@ -238,7 +240,8 @@ For a source-only installation, run `python3 -m pip install --require-hashes -r 
 
 This release supports only the pinned MCP 0.1.0 artifact and its boundary contract. Trader does not migrate or reconcile manual intents or intent journals from another package or boundary, even if the old artifact also reported 0.1.0. Keep the files unchanged and stop the old processes. Review any potentially sent action with the original exchange account before setting the old files aside as private evidence. Start new previews, confirm replacement monitor tasks, and reauthorize automated strategies under the current binding.
 
-Trader selects its pinned Local User runtime independently of MCP `serve`.
+Trader uses the pinned MCP SDK's `embedded` mode in its own process; Skills do
+not need to set `WEEX_MCP_PROFILE`.
 `WEEX_MCP_PROFILE=broker_server` does not enable Broker OAuth in Trader or its
 Skills. Run a Broker server in a separate Python environment and keep the
 Trader interpreter on its verified wheel.

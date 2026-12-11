@@ -30,6 +30,7 @@ MAX_BILLS_WINDOW_DAYS = 100
 MIN_SPLIT_WINDOW_MS = HOUR_MS
 POSITION_EPSILON = 0.00000001
 FUTURES_ORDER_LIMIT = 100
+FUTURES_ORDER_HISTORY_MAX_REQUESTS = 96
 FUTURES_LEGACY_DEMO_ORDER_LIMIT = 1000
 FUTURES_HISTORICAL_PENDING_LIMIT = 1000
 FUTURES_FILL_LIMIT = 100
@@ -1525,9 +1526,11 @@ class TradeDataAggregator:
                 ],
             )
             return [], True
+        meta = _extract_meta(payload)
+        _merge_degraded_reasons(degraded_reasons, list(meta.get("degraded_reasons") or []))
         return _normalize_orders(
             payload, "futures", trading_mode=trading_mode, canonical_symbols=self._canonical_futures_symbols
-        ), False
+        ), bool(meta.get("partial"))
 
     def _collect_recent_spot_orders(
         self,
@@ -2576,9 +2579,13 @@ class WeexApiFetcher:
             upstream_symbol = None
             local_demo_symbol = normalized_symbol
         rows: list[dict[str, Any]] = []
-        for window in split_time_range(start_ms, end_ms, max_span_days=max_span_days):
+        degraded_reasons: list[str] = []
+        requests_used = 0
+
+        def collect_window(window: TimeWindow, *, first_page_only: bool = False) -> None:
+            nonlocal requests_used
             page = 0
-            while True:
+            while requests_used < FUTURES_ORDER_HISTORY_MAX_REQUESTS:
                 query: dict[str, Any] = {
                     "startTime": window.start_ms,
                     "endTime": window.end_ms,
@@ -2595,25 +2602,42 @@ class WeexApiFetcher:
                 if mode == "demo":
                     kwargs["trading_mode"] = mode
                     kwargs["contract_client"] = contract_client
+                requests_used += 1
                 payload = self._send_contract_request(**kwargs)
                 page_rows = _extract_list_payload(payload, "items", "orders")
                 if not page_rows:
-                    break
+                    return
+                previous_count = len(rows)
                 _extend_unique_dict_rows(
                     rows,
                     page_rows,
                     identity_keys=("orderId", "clientOrderId", "time", "symbol"),
                 )
-                if len(page_rows) < page_limit:
-                    break
+                stalled = page > 0 and len(rows) == previous_count
+                if not stalled and len(page_rows) < page_limit:
+                    return
+                if stalled or first_page_only:
+                    # Some upstreams ignore page. Recover by querying disjoint,
+                    # inclusive time windows, keeping the orders already seen.
+                    if window.start_ms == window.end_ms:
+                        _merge_degraded_reasons(degraded_reasons, ["futures_order_history_pagination_not_advanced"])
+                        return
+                    midpoint = (window.start_ms + window.end_ms) // 2
+                    collect_window(TimeWindow(window.start_ms, midpoint), first_page_only=True)
+                    collect_window(TimeWindow(midpoint + 1, window.end_ms), first_page_only=True)
+                    return
                 page += 1
+            _merge_degraded_reasons(degraded_reasons, ["futures_order_history_request_limit"])
+
+        for window in split_time_range(start_ms, end_ms, max_span_days=max_span_days):
+            collect_window(window)
         if local_demo_symbol:
             rows = [
                 row
                 for row in rows
                 if str(_pick(row, "symbol", "instId") or "").strip().upper() == local_demo_symbol
             ]
-        return rows
+        return self._build_meta_payload(rows, partial=bool(degraded_reasons), degraded_reasons=degraded_reasons)
 
     def fetch_futures_fills(
         self,

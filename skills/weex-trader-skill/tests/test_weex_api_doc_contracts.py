@@ -351,7 +351,7 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(payload["mapping_version"], "trader-mcp-capability-v2")
 
         candidate = payload["verified_mcp_candidate"]
-        source_commit = "350ab932a8279b9debbcb9ef2015d4eff82d10e3"
+        source_commit = "ea0458fa9e7995d27bc2359f02d13daec92b9855"
         self.assertEqual(
             {
                 key: candidate[key]
@@ -377,8 +377,8 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(
             candidate["distribution_sha256"],
             {
-                "wheel": "fa11f581bb86bace0eb5c2716b35f0e2dc9e2f666a6ff1f9010db4eb34e13298",
-                "sdist": "d13865d6f9cb6dfb42b57a68acc1630222da5b8851b6007cce5f21c5ab490fe0",
+                "wheel": "16ac03670257c61632b6db191f5f945bdc6bee3c34a053249e0939b04d26d4f4",
+                "sdist": "6aeb64be1a7443e6cef6c3e7e74b0c5de8f403a4a1f12e6629150ad5f15454e1",
             },
         )
         for digest in candidate["distribution_sha256"].values():
@@ -426,19 +426,19 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         )
 
         expected_profiles = {
-            ("local_user", False): {
+            ("embedded", False): {
                 "tool_count": 31,
                 "tool_set_digest": "sha256:5243852221e5444f54531937befec646116795794cf6875ba3166cddd5b424e6",
-                "schema_digest": "sha256:98ce9589e75bef95006754175b3a702f3c8bc3d6dbf1b9f3b6c222ff3254ad05",
-                "manifest_digest": "sha256:e42ed1b1498cc7eb7367299062c1f18770248b8ca8410d3aed6811f53777c9a3",
-                "boundary_static_manifest_digest": "sha256:e1d7cbc75115f61059bf2d3023ed9f723147e0a7b07d0c6ddf9815743b1048df",
+                "schema_digest": "sha256:08af81a77f72176c01eb05cbc700583daae87498a0b49f30af8642961167c251",
+                "manifest_digest": "sha256:572a3b76f483edcf22dc9b04e89b2d9684023e5295bc5b7a5c7c79bacf898d45",
+                "boundary_static_manifest_digest": "sha256:91f7dacb1b3e7a1cdb39a5d21c8eed29324c3a35052cbed2319d37f8ac76ad44",
             },
-            ("local_user", True): {
+            ("embedded", True): {
                 "tool_count": 45,
                 "tool_set_digest": "sha256:246242baa02e371244c55fa3bb94747f2df3222d189796b29a1ec0280c4f2b59",
-                "schema_digest": "sha256:9f9bebcb4da1ae212624628bc3fe0598fec5d1249727381093d72d038d4618ae",
-                "manifest_digest": "sha256:42c80c4efdfcf83145b24abbaea2385610e4ccccc2c6d4c616f0138053b57de9",
-                "boundary_static_manifest_digest": "sha256:ffead70b88a66918989bf22bd805329a53c63702fcc1ca8a12288a15719c6b51",
+                "schema_digest": "sha256:b37138347e9d82c96b796e6e0d4086e53ab78d171d170878fcd6523ef566e7da",
+                "manifest_digest": "sha256:5d4a0a397774e62aa2aef2430bdc00461de07f27a6ee9cb09b388dc4ac86cc11",
+                "boundary_static_manifest_digest": "sha256:60a87c18f7ab9a7eaba012f89888dfb76e020bbd6d4b383c36e938a428f56bca",
             },
         }
         profiles = candidate["compatibility_profiles"]
@@ -494,7 +494,7 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
                     allow_nan=False,
                 ).encode("utf-8")
             ).hexdigest(),
-            "3343fdac5d5149619740dc5f8657bb52f4ec1e665e61f2c9d4dc48bd760d6cbb",
+            "b496ebd86e4d2632bca7090ad0214cc3a474ba1b7e62c65521e2e9167f10f284",
         )
 
         pending = [
@@ -513,7 +513,7 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(len(partner), 7)
         for item in partner:
             with self.subTest(key=item["legacy_key"]):
-                self.assertEqual(item["target"]["hosts"], ["local_user"])
+                self.assertEqual(item["target"]["hosts"], ["embedded"])
                 self.assertEqual(item["target"]["permission"], "USER_DATA")
                 self.assertEqual(item["target"]["variant"], "read")
                 self.assertEqual(item["auth"], "USER_DATA")

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
-from weex_agent_state import refresh_agent_records
+from weex_agent_state import MCP_RUNTIME_PROFILE, refresh_agent_records
 from weex_gui_bootstrap import (
     BOOTSTRAP_DISABLE_ENV,
     GuiBootstrapError,
@@ -35,8 +35,8 @@ TEXTS = {
         "gui_description": "Inspect the current Python runtime, required managed GUI runtime, and optionally repair GUI bootstrap state.",
         "gui_fix_help": "Provision or repair the required managed GUI runtime",
         "gui_accept_help": "Allow the GUI doctor to download the pinned managed GUI runtime when --fix is used",
-        "mcp_help": "Inspect Local MCP runtime and encrypted approval-key readiness",
-        "mcp_description": "Read-only Local MCP, Vault, and approval-key diagnostics. This command never installs, provisions, rotates, or repairs state.",
+        "mcp_help": "Inspect the embedded MCP runtime and encrypted approval-key readiness",
+        "mcp_description": "Read-only diagnostics for embedded MCP, Vault, and the approval key. This command never installs, provisions, rotates, or repairs state.",
         "status_ok_system": "GUI is healthy on the current Python runtime.",
         "status_ok_managed": "The required managed GUI runtime is ready.",
         "status_not_ready": "GUI is not ready yet.",
@@ -83,8 +83,8 @@ TEXTS = {
         "gui_description": "检查当前 Python 运行时、必需的受管 GUI 运行时，并在需要时修复 GUI bootstrap 状态。",
         "gui_fix_help": "创建或修复必需的受管 GUI 运行时",
         "gui_accept_help": "配合 --fix 使用，允许 GUI doctor 下载固定版本的受管 GUI 运行时",
-        "mcp_help": "检查本地 MCP 运行时和加密 approval key 就绪状态",
-        "mcp_description": "只读检查本地 MCP、Vault 和 approval key；不会安装、创建、轮换或修复任何状态。",
+        "mcp_help": "检查嵌入式 MCP 运行时和加密 approval key 就绪状态",
+        "mcp_description": "只读检查嵌入式 MCP、Vault 和 approval key；不会安装、创建、轮换或修复任何状态。",
         "status_ok_system": "当前 Python 运行时的 GUI 状态正常。",
         "status_ok_managed": "必需的受管 GUI 运行时已经可用。",
         "status_not_ready": "GUI 运行时当前还没有就绪。",
@@ -351,7 +351,7 @@ def _failed_mcp_runtime_status(*, trade_enabled: bool) -> dict[str, Any]:
         "expected_version": None,
         "package_ok": False,
         "manifest_ok": False,
-        "runtime_profile": "local_user",
+        "runtime_profile": MCP_RUNTIME_PROFILE,
         "trade_enabled": trade_enabled,
         "manifest_version": None,
         "tool_contract_version": None,

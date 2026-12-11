@@ -56,7 +56,7 @@ def ready_mcp_runtime() -> dict[str, object]:
         "expected_version": "0.3.0",
         "package_ok": True,
         "manifest_ok": True,
-        "runtime_profile": "local_user",
+        "runtime_profile": "embedded",
         "trade_enabled": False,
         "manifest_version": 2,
         "tool_contract_version": "2",
@@ -291,6 +291,7 @@ class WeexPartnerApiContractTests(unittest.TestCase):
         )
 
         self.assertTrue(result["ok"])
+        self.assertEqual(result["runtime"]["mcp"]["runtime_profile"], "embedded")
         self.assertEqual(result["environment"], "partner_test")
         self.assertEqual(
             result["profile"],
@@ -412,7 +413,8 @@ class WeexPartnerApiContractTests(unittest.TestCase):
             "not_installed": {**ready_mcp_runtime(), "installed": False},
             "package_mismatch": {**ready_mcp_runtime(), "package_ok": False},
             "manifest_mismatch": {**ready_mcp_runtime(), "manifest_ok": False},
-            "wrong_profile": {**ready_mcp_runtime(), "runtime_profile": "broker_server"},
+            "broker_profile": {**ready_mcp_runtime(), "runtime_profile": "broker_server"},
+            "legacy_local_user_profile": {**ready_mcp_runtime(), "runtime_profile": "local_user"},
             "trade_enabled": {**ready_mcp_runtime(), "trade_enabled": True},
             "action_required": {
                 **ready_mcp_runtime(),

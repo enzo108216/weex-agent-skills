@@ -37,7 +37,7 @@ SKILL_ROOT = Path(__file__).resolve().parent.parent
 MAPPING_PATH = SKILL_ROOT / "references" / "mcp-capability-mapping.json"
 BOUNDARY_CONTRACT_PATH = SKILL_ROOT / "references" / "mcp-boundary-contract-v2.json"
 EXPECTED_MAPPING_VERSION = "trader-mcp-capability-v2"
-LOCAL_RUNTIME_PROFILE = "local_user"
+EMBEDDED_RUNTIME_PROFILE = "embedded"
 PUBLIC_RUNTIME_PROFILE = "default"
 _OFFICIAL_DEMO_TOOL_PATHS = {
     "account_get_balance": "/capi/v3/account/balance",
@@ -100,7 +100,7 @@ class McpGatewayError(RuntimeError):
 @dataclass(frozen=True)
 class _McpRuntime:
     package_version: str
-    build_local_user_service: Any
+    build_embedded_service: Any
     describe_request: Any
     Settings: Any
     VerifiedPrincipal: Any
@@ -280,7 +280,7 @@ def _load_default_runtime(expected_version: str) -> _McpRuntime:
         public_service = _import_runtime_module(package, "weex_mcp.service").build_default_service
         return _McpRuntime(
             package_version=expected_version,
-            build_local_user_service=local_module.build_local_user_service,
+            build_embedded_service=local_module.build_embedded_service,
             describe_request=local_module.describe_request,
             Settings=settings_module.Settings,
             VerifiedPrincipal=context_module.VerifiedPrincipal,
@@ -296,7 +296,7 @@ def _load_default_runtime(expected_version: str) -> _McpRuntime:
     except Exception as exc:
         raise McpGatewayError(
             "mcp_runtime_incompatible",
-            "The installed WEEX MCP package does not expose the required Local runtime API.",
+            "The installed WEEX MCP package does not expose the required embedded runtime API.",
         ) from exc
 
 
@@ -452,7 +452,7 @@ def _safe_digest(value: Any) -> str | None:
 def _runtime_symbols_are_valid(runtime: Any) -> bool:
     required = (
         "package_version",
-        "build_local_user_service",
+        "build_embedded_service",
         "describe_request",
         "Settings",
         "VerifiedPrincipal",
@@ -471,7 +471,7 @@ def _select_verified_candidate(
     mapping: Any,
     *,
     trade_enabled: bool,
-    runtime_profile: str = LOCAL_RUNTIME_PROFILE,
+    runtime_profile: str = EMBEDDED_RUNTIME_PROFILE,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if not isinstance(mapping, dict) or mapping.get("mapping_version") != EXPECTED_MAPPING_VERSION:
         raise McpGatewayError("mcp_mapping_invalid", "The Trader MCP capability mapping version is not supported.")
@@ -535,7 +535,7 @@ def _select_verified_candidate(
     for item in profiles:
         if (
             not isinstance(item, dict)
-            or item.get("runtime_profile") not in (LOCAL_RUNTIME_PROFILE, PUBLIC_RUNTIME_PROFILE)
+            or item.get("runtime_profile") not in (EMBEDDED_RUNTIME_PROFILE, PUBLIC_RUNTIME_PROFILE)
             or not isinstance(item.get("trade_enabled"), bool)
         ):
             raise McpGatewayError("mcp_mapping_invalid", "The verified WEEX MCP profile matrix is invalid.")
@@ -560,8 +560,8 @@ def _select_verified_candidate(
                 raise McpGatewayError("mcp_mapping_invalid", "The verified WEEX MCP profile digest is invalid.")
         if key == (runtime_profile, trade_enabled):
             selected.append(dict(item))
-    local_profiles = {(LOCAL_RUNTIME_PROFILE, False), (LOCAL_RUNTIME_PROFILE, True)}
-    if seen not in (local_profiles, local_profiles | {(PUBLIC_RUNTIME_PROFILE, False)}) or len(selected) != 1:
+    embedded_profiles = {(EMBEDDED_RUNTIME_PROFILE, False), (EMBEDDED_RUNTIME_PROFILE, True)}
+    if seen not in (embedded_profiles, embedded_profiles | {(PUBLIC_RUNTIME_PROFILE, False)}) or len(selected) != 1:
         raise McpGatewayError("mcp_mapping_invalid", "The verified WEEX MCP profile matrix is incomplete.")
     return dict(candidate), selected[0]
 
@@ -857,7 +857,7 @@ def _validate_request_description(
         or (private_request and any(normalized.get(key) != item for key, item in auth_headers.items()))
     ):
         raise McpGatewayError(
-            "mcp_contract_mismatch", "The WEEX MCP request description violates the Local route contract."
+            "mcp_contract_mismatch", "The WEEX MCP request description violates the embedded route contract."
         )
     manifest_payload = dict(manifest)
     stored = manifest_payload.pop("manifest_digest", None)
@@ -865,7 +865,7 @@ def _validate_request_description(
         "manifest_version": 2,
         "package_version": candidate["package_version"],
         "tool_contract_version": candidate["tool_contract_version"],
-        "runtime_profile": LOCAL_RUNTIME_PROFILE,
+        "runtime_profile": EMBEDDED_RUNTIME_PROFILE,
         "trade_enabled": trade_enabled,
         "credential_modes": [],
         "delegated_authorization": False,
@@ -946,7 +946,12 @@ def describe_local_mcp_request(
             partner_timeout_seconds=float(timeout_seconds),
             request_locale=request_locale,
         )
-        description = runtime.describe_request(settings=settings, name=name, arguments=dict(arguments))
+        description = runtime.describe_request(
+            settings=settings,
+            name=name,
+            arguments=dict(arguments),
+            runtime_profile=EMBEDDED_RUNTIME_PROFILE,
+        )
     except Exception as exc:
         code, message = getattr(exc, "code", None), getattr(exc, "message", None)
         if isinstance(code, str) and code and isinstance(message, str) and message:
@@ -1209,7 +1214,7 @@ class _PublicOnlySecretProvider:
 
 
 class LocalMcpGateway:
-    """Immutable Local User composition bound to one profile and route pair."""
+    """Immutable embedded composition bound to one profile and route pair."""
 
     def __init__(
         self,
@@ -1286,7 +1291,7 @@ class LocalMcpGateway:
         if not _runtime_symbols_are_valid(runtime):
             raise McpGatewayError(
                 "mcp_runtime_incompatible",
-                "The installed WEEX MCP package does not expose the required Local runtime API.",
+                "The installed WEEX MCP package does not expose the required embedded runtime API.",
             )
         if runtime.package_version != candidate["package_version"]:
             raise McpGatewayError(
@@ -1364,10 +1369,10 @@ class LocalMcpGateway:
             if expected["runtime_profile"] == PUBLIC_RUNTIME_PROFILE:
                 self._service = runtime.build_default_service(settings=settings)
             else:
-                self._service = runtime.build_local_user_service(**service_arguments)
+                self._service = runtime.build_embedded_service(**service_arguments)
         except Exception as exc:
             raise McpGatewayError(
-                "mcp_runtime_incompatible", "The WEEX MCP Local runtime could not be constructed."
+                "mcp_runtime_incompatible", "The WEEX MCP runtime could not be constructed."
             ) from exc
         self._request_counter = 0
         self._session_id = (
@@ -2128,7 +2133,7 @@ def _probe_status(
         "expected_version": safe_expected,
         "package_ok": safe_package_ok,
         "manifest_ok": safe_manifest_ok,
-        "runtime_profile": LOCAL_RUNTIME_PROFILE,
+        "runtime_profile": EMBEDDED_RUNTIME_PROFILE,
         "trade_enabled": trade_enabled if isinstance(trade_enabled, bool) else False,
         "manifest_version": manifest_version if manifest_version == 2 else None,
         "tool_contract_version": safe_tool,

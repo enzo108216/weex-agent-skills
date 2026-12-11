@@ -73,7 +73,7 @@ def _validate_matrix_cases(cases: list[dict[str, Any]]) -> bool:
             or not _matches(case.get("wheel_sha256"), r"[0-9a-f]{64}")
             or not _matches(case.get("package_version"), r"[0-9]+\.[0-9]+\.[0-9]+")
             or not _matches(case.get("expected_package_version"), r"[0-9]+\.[0-9]+\.[0-9]+")
-            or (case["package_version"] == case["expected_package_version"]) != matching
+            or (matching and case["package_version"] != case["expected_package_version"])
         ):
             return False
         provenance = ("mapping_digest", "inventory_digest", "matrix_digest")
@@ -158,7 +158,7 @@ def _read_pin(trader: Path) -> dict[str, Any]:
         kind = profile.get("runtime_profile")
         if (
             type(mode) is not bool
-            or kind not in ("local_user", "default")
+            or kind not in ("local_user", "embedded", "default")
             or not _is_digest(profile["manifest_digest"])
             or not _is_digest(profile["boundary_static_manifest_digest"])
         ):
@@ -167,7 +167,7 @@ def _read_pin(trader: Path) -> dict[str, Any]:
             if public_seen or mode or profile.get("tool_count") != 13:
                 raise ValueError("Trader revision has invalid compatibility profile evidence")
             public_seen = True
-            # This matrix compares Local read/Trade modes. The public
+            # This matrix compares the Skill's read/Trade compositions. The public
             # composition is verified separately against the installed wheel.
             continue
         if mode in profiles:
@@ -175,6 +175,8 @@ def _read_pin(trader: Path) -> dict[str, Any]:
         profiles[mode] = profile
     if set(profiles) != set(_MODES):
         raise ValueError("Trader revision is missing a compatibility profile")
+    if profiles[False]["runtime_profile"] != profiles[True]["runtime_profile"]:
+        raise ValueError("Trader revision mixes compatibility profiles")
     return {
         "version": pin["package_version"],
         "wheel_sha256": wheel_hash,
@@ -241,6 +243,7 @@ def _matrix_case(
         exit_code == 0
         and status.get("version") == wheel_pin["version"]
         and status.get("expected_version") == skill_pin["version"]
+        and status.get("runtime_profile") == profile["runtime_profile"]
         and status.get("trade_enabled") is trade_enabled
     )
     result = "failed"

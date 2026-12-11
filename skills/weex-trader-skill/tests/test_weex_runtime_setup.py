@@ -67,7 +67,7 @@ class RuntimeSetupTests(unittest.TestCase):
                 "expected_version": "0.3.20",
                 "package_ok": True,
                 "manifest_ok": True,
-                "runtime_profile": "local_user",
+                "runtime_profile": "embedded",
                 "trade_enabled": False,
                 "manifest_version": 2,
                 "tool_contract_version": "2",

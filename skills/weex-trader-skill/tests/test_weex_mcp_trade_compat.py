@@ -171,7 +171,7 @@ class TradeMappingContractTests(unittest.TestCase):
         ).hexdigest()
         self.assertEqual(
             capabilities_digest,
-            "3343fdac5d5149619740dc5f8657bb52f4ec1e665e61f2c9d4dc48bd760d6cbb",
+            "b496ebd86e4d2632bca7090ad0214cc3a474ba1b7e62c65521e2e9167f10f284",
         )
 
 

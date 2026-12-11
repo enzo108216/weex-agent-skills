@@ -2505,6 +2505,64 @@ class ApiFetcherTests(unittest.TestCase):
             },
         )
 
+    def test_repeated_futures_history_uses_bounded_time_windows_without_losing_orders(self) -> None:
+        fetcher = aggregator.WeexApiFetcher()
+        records = [
+            {"orderId": index, "symbol": "BTCUSDT", "time": index}
+            for index in (12, 17, 18)
+        ]
+        queries = []
+
+        def fetch(*, query, **_):
+            if len(queries) == 7:
+                self.fail("order history kept asking for the same page")
+            queries.append((query["startTime"], query["endTime"], query["page"]))
+            return [
+                row for row in reversed(records)
+                if query["startTime"] <= row["time"] <= query["endTime"]
+            ][:query["limit"]]
+
+        with mock.patch.object(aggregator, "FUTURES_ORDER_LIMIT", 2), mock.patch.object(
+            fetcher, "_send_contract_request", side_effect=fetch,
+        ):
+            payload = fetcher.fetch_futures_orders(
+                profile_name="demo", start_ms=10, end_ms=19, symbol="BTCUSDT",
+            )
+
+        self.assertCountEqual(payload, records)
+        self.assertEqual(queries[:2], [(10, 19, 0), (10, 19, 1)])
+        self.assertIn((10, 14, 0), queries)
+        self.assertIn((15, 19, 0), queries)
+
+    def test_futures_history_in_one_millisecond_marks_partial_and_keeps_known_rows(self) -> None:
+        fetcher = aggregator.WeexApiFetcher()
+        page = [{"orderId": index, "symbol": "BTCUSDT", "time": 10} for index in (41, 42)]
+        with mock.patch.object(aggregator, "FUTURES_ORDER_LIMIT", 2), mock.patch.object(
+            fetcher, "_send_contract_request", side_effect=[page, page, []],
+        ) as send:
+            payload = fetcher.fetch_futures_orders(
+                profile_name="demo", start_ms=10, end_ms=10, symbol="BTCUSDT",
+            )
+
+        self.assertEqual([c.kwargs["query"]["page"] for c in send.call_args_list], [0, 1])
+        self.assertEqual(payload["items"], page)
+        self.assertTrue(payload["_meta"]["partial"])
+
+    def test_futures_history_request_budget_spans_split_windows(self) -> None:
+        fetcher = aggregator.WeexApiFetcher()
+        page = [{"orderId": 1, "symbol": "BTCUSDT", "time": 10}]
+        with mock.patch.object(aggregator, "FUTURES_ORDER_LIMIT", 1), mock.patch.object(
+            aggregator, "FUTURES_ORDER_HISTORY_MAX_REQUESTS", 3,
+        ), mock.patch.object(fetcher, "_send_contract_request", return_value=page) as send:
+            payload = fetcher.fetch_futures_orders(
+                profile_name="demo", start_ms=10, end_ms=20, symbol="BTCUSDT",
+            )
+
+        self.assertEqual(send.call_count, 3)
+        self.assertEqual(payload["items"], page)
+        self.assertTrue(payload["_meta"]["partial"])
+        self.assertIn("futures_order_history_request_limit", payload["_meta"]["degraded_reasons"])
+
     def test_fetch_historical_pending_orders_splits_has_more_windows_without_undocumented_page(self) -> None:
         fetcher = aggregator.WeexApiFetcher()
         queries: list[dict[str, object]] = []
