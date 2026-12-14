@@ -238,13 +238,25 @@ python3 scripts/weex_contract_api.py call --endpoint market.get_server_time --dr
 
 For a source-only installation, run `python3 -m pip install --require-hashes -r requirements.lock` from the Trader Skill directory, then install the supplied wheel with `python3 scripts/weex_runtime_setup.py --mcp-wheel /absolute/path/to/weex_mcp-WHEEL.whl --pretty`. Rerun full setup or the offline check above to verify the installed pair. Full setup returns an error if the pinned MCP package or contract is missing or mismatched. On Windows use the same `py -3` or virtual-environment interpreter throughout. The MCP install uses only the local wheel, checks the pinned SHA-256, and replaces any existing MCP package in that interpreter. Locked Python dependencies still need an index or a local wheelhouse; for an offline wheelhouse set `PIP_NO_INDEX=1` and `PIP_FIND_LINKS` to its path. Before importing MCP, Trader verifies the installed files against the hashes derived from the wheel.
 
-This release supports only the pinned MCP 0.1.0 artifact and its boundary contract. Trader does not migrate or reconcile manual intents or intent journals from another package or boundary, even if the old artifact also reported 0.1.0. Keep the files unchanged and stop the old processes. Review any potentially sent action with the original exchange account before setting the old files aside as private evidence. Start new previews, confirm replacement monitor tasks, and reauthorize automated strategies under the current binding.
-
 Trader uses the pinned MCP SDK's `embedded` mode in its own process; Skills do
 not need to set `WEEX_MCP_PROFILE`.
 `WEEX_MCP_PROFILE=broker_server` does not enable Broker OAuth in Trader or its
 Skills. Run a Broker server in a separate Python environment and keep the
 Trader interpreter on its verified wheel.
+
+### Recover a manual preview after an upgrade
+
+Use this procedure only when the pinned `embedded` MCP package and manifest pass preflight but manual preview reports `intent_contract_unsupported` or “Manual mutation records do not match the current MCP contract.” An updated wheel or an occupied preview slot alone does not require recovery. Trader cannot migrate mismatched records with `discard-preview` or `reconcile-intent`.
+
+Diagnose read-only first. Archive local records only with the user's authorization for this recovery.
+
+1. Check that no dispatch is in progress before stopping idle old Trader processes. If any Trader or Monitor caller can still write to the shared state directory, or you cannot establish exclusive access, leave the files in place. Use the same Trader launcher and `WEEX_TRADER_SKILL_HOME` (default `~/.weex-trader-skill`) to locate `order-intent.json` and `manual-mutation-intent-audit.jsonl`. Keep their contents private.
+2. Validate the files that exist using the identified previous Skill/MCP contract. If that contract or the evidence cannot be verified, stop.
+   - If the audit journal exists, validate every entry, including its digest and the recorded intent binding. A valid, previously authorized archive with an unknown outcome stays unknown. If only the journal exists, verify it without creating an active intent.
+   - If an active intent exists, check its effective state under the previous contract, including any matching audit entry that supersedes the active file. Proceed only if a matching valid audit entry establishes a terminal outcome or a previously authorized archive, or if the previous contract and available evidence prove the intent never entered dispatch. That proof of no dispatch is required when only the active file exists.
+   - For a potentially sent action that still needs checking, query read-only with the original saved account, market, environment, and exact order identity. An exchange read cannot substitute for the required local audit evidence. An expired preview or a missing order on an incomplete query cannot prove that nothing was sent. If a relevant outcome remains unresolved without a valid prior archive, or any evidence is missing, invalid, or conflicting, leave the files in place.
+3. Save byte-for-byte copies of the existing files in a dated, owner-only backup directory outside the active paths. Verify the copies and confirm the originals have not changed before removing any file from its active path. Only archive files that exist. If any move fails, keep or restore the originals and leave originally absent files absent. Do not rewrite records or digests, remove lock files, or change profiles, Vault, or automatic strategy state.
+4. Report the backup location and retry only the requested preview with the current pinned pair and intended profile and environment. Do not resend an old action or reuse its confirmation. A new submission still requires confirmation of the fresh preview. Replacement monitor tasks and automated strategy authorizations follow their own confirmation flows.
 
 ## Aggregation And Trade Guard
 
