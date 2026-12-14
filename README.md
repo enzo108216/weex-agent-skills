@@ -24,7 +24,7 @@ npx skills add https://github.com/weex-labs/weex-agent-skills --all
 
 OpenClaw users should use the dedicated [Git and symlink workflow](#install-or-update-openclaw) below instead of this `npx` command.
 
-2. Use Python 3.11 or newer and [install the matching MCP wheel](skills/weex-trader-skill/references/script-operations.md#installing-the-verified-mcp-wheel) in Trader's Python environment. Use the wheel supplied with the release bundle or obtain the matching wheel separately for a source checkout. Trader runs locally without a separate MCP server or Broker OAuth. Then mention the skill in chat:
+2. Use Python 3.11 or newer and [install the matching MCP wheel](skills/weex-trader-skill/references/script-operations.md#installing-the-verified-mcp-wheel) in Trader's Python environment. Use the wheel supplied with the release bundle or obtain the exact wheel specified by the [artifact pin](skills/weex-trader-skill/references/mcp-capability-mapping.json) for a source checkout. Trader uses MCP in Embedded mode (`embedded`) and needs no separate MCP server or Broker OAuth. Then mention the skill in chat:
 
 ```text
 Use $weex-trader-skill to check the latest BTCUSDT spot price.

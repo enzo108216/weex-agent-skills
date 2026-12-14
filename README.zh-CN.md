@@ -24,7 +24,7 @@ npx skills add https://github.com/weex-labs/weex-agent-skills --all
 
 OpenClaw 用户不要使用上面的 `npx` 命令，请改用下方的 [Git 仓库与软链接流程](#安装或更新-openclaw)。
 
-2. 使用 Python 3.11 或更新版本，在 Trader 的 Python 环境中[安装匹配的 MCP wheel](skills/weex-trader-skill/references/script-operations.md#installing-the-verified-mcp-wheel)。使用交付包中的配套 wheel；从源码安装时需另取匹配的 wheel。Trader 在本地运行，无需单独部署 MCP 服务或配置 Broker OAuth。安装后，在聊天中调用：
+2. 使用 Python 3.11 或更新版本，在 Trader 的 Python 环境中[安装匹配的 MCP wheel](skills/weex-trader-skill/references/script-operations.md#installing-the-verified-mcp-wheel)。使用交付包中的配套 wheel；从源码安装时，取用[制品锁](skills/weex-trader-skill/references/mcp-capability-mapping.json)指定的 wheel。Trader 使用 MCP 嵌入模式（`embedded`），无需单独部署 MCP 服务或配置 Broker OAuth。安装后，在聊天中调用：
 
 ```text
 使用 $weex-trader-skill 查询 BTCUSDT 最新现货价格。
