@@ -8,6 +8,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -366,13 +367,15 @@ class McpRequestDescriptionIntegrationTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"WEEX_MCP_PROFILE": "broker_server"}),
             mock.patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected HTTP request")),
         ):
-            for trade_enabled, expected_count in ((False, 31), (True, 45)):
-                with self.subTest(trade_enabled=trade_enabled):
+            for trade_enabled, wallet_enabled, expected_count in (
+                (False, False, 32), (False, True, 33), (True, False, 46), (True, True, 47),
+            ):
+                with self.subTest(trade_enabled=trade_enabled, wallet_enabled=wallet_enabled):
                     gateway = LocalMcpGateway(
                         profile_id="offline-catalog-profile",
                         effective_spot_base_url="https://api-spot.weex.com",
                         effective_futures_base_url="https://api-contract.weex.com",
-                        trade_enabled=trade_enabled, timeout_seconds=3,
+                        trade_enabled=trade_enabled, wallet_enabled=wallet_enabled, timeout_seconds=3,
                         profile_loader=lambda profile_id: {"profile_id": profile_id},
                         credential_loader=credential_loader,
                         binding_key_loader=lambda: binding_key,
@@ -381,12 +384,104 @@ class McpRequestDescriptionIntegrationTests(unittest.TestCase):
                     tools = gateway._fresh_preflight()
                     self.assertEqual(gateway.runtime_status()["runtime_profile"], "embedded")
                     self.assertEqual(len(tools), expected_count)
+                    self.assertIn("account_get_funding_balances", tools)
+                    self.assertEqual("wallet_transfer_self" in tools, wallet_enabled)
                     self.assertTrue(broker_tools.isdisjoint(tools))
+                    with self.assertRaises(McpGatewayError) as unconfirmed:
+                        gateway.call_typed_tool("wallet_transfer_self", {})
+                    self.assertEqual(
+                        unconfirmed.exception.code,
+                        "execution_grant_required" if wallet_enabled else "unsupported_tool",
+                    )
                     for name in broker_tools:
                         with self.assertRaises(McpGatewayError) as error:
                             gateway.call_typed_tool(name, {})
                         self.assertEqual(error.exception.code, "unsupported_tool")
         credential_loader.assert_not_called()
+
+    def test_pinned_embedded_funding_and_wallet_use_bound_credential_and_one_confirmed_post(self) -> None:
+        from weex_mcp_gateway import LocalMcpGateway, _require_runtime_package
+        from weex_mcp_read_compat import LocalMcpReadSettings, McpReadFacade
+        from weex_mcp_trade_compat import LocalMcpTradeSettings, McpTradeFacade
+
+        if importlib.util.find_spec("weex_mcp") is None:
+            self.skipTest("verified weex-mcp package is not installed")
+        candidate = json.loads(MAPPING_PATH.read_text(encoding="utf-8"))["verified_mcp_candidate"]
+        _require_runtime_package(candidate["package_version"])
+        from weex_mcp.adapters.account import WeexHttpResponse
+
+        profile = "embedded-wallet-test"
+        spot = "https://api-spot.weex.com"
+        futures = "https://api-contract.weex.com"
+        key = "offline-test-local-binding-key-for-wallet"
+        status = {"present": True, "valid": True, "length": len(key),
+                  "fp_sha256": hashlib.sha256(key.encode()).hexdigest()[:16]}
+        credential = SimpleNamespace(api_key="fixture-key", api_secret="fixture-secret", api_passphrase="fixture-pass")
+        coin_balance = {"asset": "USDT", "balance": "2.000000010", "available": "2.000000010",
+                        "frozen": "0", "locked": "0"}
+        requests = []
+
+        def transport(request, _timeout):
+            requests.append(request)
+            if request["method"] == "GET":
+                data = [coin_balance]
+            else:
+                data = {"bizId": "openapi_" + json.loads(request["data"])["bizId"],
+                        "result": True, "transferId": None}
+            return WeexHttpResponse(status=200, body=json.dumps({"code": 0, "data": data}).encode())
+
+        def make_gateway(**options):
+            gateway = LocalMcpGateway(
+                **options, profile_loader=lambda name: {"profile_id": name},
+                credential_loader=lambda _: credential, binding_key_loader=lambda: key,
+                binding_key_status_loader=lambda: status,
+            )
+            gateway._service.account_adapter.transport = transport
+            if options.get("wallet_enabled"):
+                gateway._service._wallet_adapter.transport = transport
+            return gateway
+
+        with (
+            tempfile.TemporaryDirectory() as home,
+            mock.patch.dict(os.environ, {"WEEX_TRADER_SKILL_HOME": home, "WEEX_WALLET_ENABLED": "true"}),
+            mock.patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected HTTP request")),
+        ):
+            read = McpReadFacade(settings=LocalMcpReadSettings(
+                profile_id=profile, spot_base_url=spot, futures_base_url=futures,
+                timeout_seconds=3, locale="en-US",
+            ), gateway_factory=make_gateway)
+            result = read.funding_balances(coin="USDT")
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["data"]["balances"], [coin_balance])
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(requests[0]["url"], spot + "/api/v3/account/funding-assets?coin=USDT")
+            self.assertEqual(requests[0]["headers"]["ACCESS-KEY"], credential.api_key)
+
+            def wallet_facade():
+                return McpTradeFacade(settings=LocalMcpTradeSettings(
+                    profile_id=profile, spot_base_url=spot, futures_base_url=futures,
+                    timeout_seconds=3, locale="en-US",
+                ), gateway_factory=make_gateway)
+
+            preview = wallet_facade().preview_wallet_transfer({
+                "from_account_type": "FUNDING", "to_account_type": "UNIMARGIN",
+                "coin": "USDT", "amount": "0.00000001",
+            })
+            self.assertTrue(preview["ok"], preview)
+            self.assertEqual(len(requests), 1)
+            binding = {"intent_id": preview["intent_id"], "prepared_artifact_digest": preview["risk_signature"]}
+            confirmation = wallet_facade().confirm_intent(**binding)
+            self.assertTrue(confirmation["ok"], confirmation)
+            self.assertEqual(confirmation["data"]["result"], True)
+            wallet_facade().confirm_intent(**binding)
+            self.assertEqual(len(requests), 2)
+            self.assertEqual(requests[1]["method"], "POST")
+            self.assertEqual(requests[1]["url"], spot + "/api/v3/wallet/transfer/self")
+            self.assertEqual(requests[1]["headers"]["ACCESS-KEY"], credential.api_key)
+            self.assertEqual(json.loads(requests[1]["data"]), {
+                "fromAccountType": "FUNDING", "toAccountType": "UNIMARGIN",
+                "coin": "USDT", "amount": "0.00000001", "bizId": preview["summary"]["transfer"]["biz_id"],
+            })
 
     def test_all_51_reads_and_21_writes_match_mcp_routes(self) -> None:
         from weex_mcp_gateway import _require_runtime_package

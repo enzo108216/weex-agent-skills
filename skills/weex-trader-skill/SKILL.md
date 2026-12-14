@@ -46,7 +46,9 @@ These auto-detect language from `agent-init.json`.
 ## Routing
 
 - Contract/futures tasks: use `scripts/weex_contract_api.py`; simulated futures trading uses explicit `--trading-mode demo`. The four existing `sim.*` CLI keys use standard futures routes on saved profiles bound to `https://api-sim.weex.com` or `https://stg-api-sim.weex.tech`. See `references/script-operations.md` for the mapping.
-- Spot tasks: use `scripts/weex_spot_api.py`
+- Spot tasks: use `scripts/weex_spot_api.py`.
+- Funding balance: with the user's real-trading profile, use `weex_spot_api.py funding-balances` with optional `--coin`. This reads the bound account and is distinct from Funding bills.
+- For a same-UID transfer, use `weex_spot_api.py preview-wallet-transfer` from the saved profile and only when the user has enabled `WEEX_WALLET_ENABLED=true`. Show the exact source, destination, coin, amount, and real-funds impact from the preview. After explicit confirmation, use `weex_trade_guard.py confirm-mutation` with the latest intent ID and risk signature plus `--trading-mode live --confirm-live`. For pending or unknown outcomes, use read-only `reconcile-intent` to review the saved transfer; never resend it automatically.
 - Partner queries: accept only structured requests from `weex-partner-skill` and execute them with `scripts/weex_partner_api.py`; Trader owns profile selection, Vault-backed credential-ref injection, exact-host preflight, and the legacy envelope, while MCP owns REST signing and HTTPS transport
 - Replay, profile, or order-risk inputs for the analysis skill: collect live data with `scripts/weex_trade_data_aggregator.py`, then pass the normalized JSON into `weex-analysis-skill`
 - Order preview, TP/SL preview, account-risk scan, and confirmation flows: use `scripts/weex_trade_guard.py`

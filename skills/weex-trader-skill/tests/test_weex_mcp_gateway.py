@@ -775,6 +775,21 @@ class VaultSecretProviderTests(GatewayFixture):
 
 
 class LocalMcpGatewayTests(GatewayFixture):
+    def test_wallet_without_trade_is_a_grant_mutation_catalog(self) -> None:
+        availability = {
+            "effective_tools": ["wallet_transfer_self"],
+            "private_read_ready": True,
+            "mutation_ready": True,
+            "action_required": [],
+        }
+        self.assertTrue(self.gateway_module._validate_runtime_availability(
+            availability, names=["wallet_transfer_self"], trade_enabled=False, wallet_enabled=True,
+        )["mutation_ready"])
+        with self.assertRaises(self.gateway_module.McpGatewayError):
+            self.gateway_module._validate_runtime_availability(
+                availability, names=["wallet_transfer_self"], trade_enabled=False,
+            )
+
     def test_module_import_has_no_runtime_dependency_or_legacy_authorization_surface(self) -> None:
         source = MODULE_PATH.read_text(encoding="utf-8")
         for forbidden in (

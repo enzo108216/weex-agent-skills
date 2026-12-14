@@ -294,6 +294,25 @@ class McpReadFacade:
             single_symbol=arguments.get("symbol") is not None,
         )
 
+    def funding_balances(self, *, coin: str | None = None) -> dict[str, Any]:
+        if self.settings.profile_id is None:
+            raise McpReadCompatibilityError("profile_required", "A saved profile is required for Funding balances.")
+        arguments = {"coin": coin} if coin is not None else {}
+        try:
+            wrapped = self._get_gateway(profile_id=self.settings.profile_id).call_typed_tool(
+                "account_get_funding_balances", arguments,
+            )
+        except McpGatewayError as exc:
+            return {"ok": False, "status": None, "error": {"code": exc.code, "message": exc.message}}
+        unwrapped = _unwrap_gateway_result(wrapped)
+        if unwrapped is None:
+            return _compat_error("The WEEX MCP Funding result wrapper is invalid.")
+        payload, transport_meta = unwrapped
+        field = "data" if payload["ok"] else "error"
+        if not isinstance(payload.get(field), dict):
+            return _compat_error("The WEEX MCP Funding result is invalid.")
+        return {"ok": payload["ok"], "status": _http_status(transport_meta), field: payload[field]}
+
     def describe(
         self,
         *,

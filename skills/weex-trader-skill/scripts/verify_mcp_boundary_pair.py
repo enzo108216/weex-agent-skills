@@ -268,7 +268,7 @@ def validate_artifact_pin_candidate(
         ):
             raise ValueError("Trader artifact pin installed file hashes are invalid")
     profiles = candidate.get("compatibility_profiles")
-    if not isinstance(profiles, list) or len(profiles) not in (2, 3):
+    if not isinstance(profiles, list) or len(profiles) not in (2, 3, 4, 5):
         raise ValueError("Trader artifact pin compatibility profiles are invalid")
     expected_profile_fields = {
         "runtime_profile",
@@ -279,11 +279,12 @@ def validate_artifact_pin_candidate(
         "manifest_digest",
         "boundary_static_manifest_digest",
     }
-    seen_compositions: set[tuple[str, bool]] = set()
+    seen_compositions: set[tuple[str, bool, bool]] = set()
     for profile in profiles:
         if (
             not isinstance(profile, dict)
-            or set(profile) != expected_profile_fields
+            or set(profile) - {"wallet_enabled"} != expected_profile_fields
+            or not isinstance(profile.get("wallet_enabled", False), bool)
             or profile.get("runtime_profile") not in ("embedded", "default")
             or not isinstance(profile.get("trade_enabled"), bool)
             or isinstance(profile.get("tool_count"), bool)
@@ -301,14 +302,15 @@ def validate_artifact_pin_candidate(
             )
         ):
             raise ValueError("Trader artifact pin compatibility profiles are invalid")
-        composition = (profile["runtime_profile"], profile["trade_enabled"])
+        composition = (profile["runtime_profile"], profile["trade_enabled"], profile.get("wallet_enabled", False))
         if composition in seen_compositions or (
-            composition[0] == "default" and (composition[1] or profile["tool_count"] != 13)
+            composition[0] == "default" and (any(composition[1:]) or profile["tool_count"] != 13)
         ):
             raise ValueError("Trader artifact pin compatibility profiles are invalid")
         seen_compositions.add(composition)
-    embedded = {("embedded", False), ("embedded", True)}
-    if seen_compositions not in (embedded, embedded | {("default", False)}):
+    embedded = {("embedded", trade, False) for trade in (False, True)}
+    wallet = {("embedded", trade, True) for trade in (False, True)}
+    if seen_compositions - {("default", False, False)} not in (embedded, embedded | wallet):
         raise ValueError("Trader artifact pin compatibility profile matrix is incomplete")
     return candidate
 

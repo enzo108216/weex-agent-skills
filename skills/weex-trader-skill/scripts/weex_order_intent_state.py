@@ -56,8 +56,11 @@ _INTENT_CONTRACT_VERSIONS = {
 _UNSUPPORTED_MCP_CONTRACT = (
     "Manual mutation records do not match the current MCP contract. Preserve the files for manual review."
 )
+WALLET_TRANSFER_TOOL = "wallet_transfer_self"
+_WALLET_FIELDS = frozenset({"from_account_type", "to_account_type", "coin", "amount"})
 _DIRECT_TOOLS = frozenset(
     {
+        WALLET_TRANSFER_TOOL,
         "trade_place_order",
         "trade_cancel_order",
         "trade_update_leverage",
@@ -672,18 +675,27 @@ def _validate_manual_intent(value: Any) -> dict[str, Any]:
             "intent_state_corrupt",
             "Stored PreparedMutation precondition is invalid.",
         )
+    if value.get("tool_name") == WALLET_TRANSFER_TOOL:
+        route_matches = (
+            value.get("action") == "transfer_self"
+            and value.get("market") == "spot"
+            and value.get("trading_mode") == "live"
+            and _WALLET_FIELDS <= direct_arguments.keys() <= _WALLET_FIELDS | {"biz_id", "params"}
+        )
+    else:
+        route_matches = (
+            value.get("market") == direct_arguments.get("market")
+            and value.get("trading_mode") == direct_arguments.get("trading_mode")
+        )
     if (
         value.get("tool_name") not in _DIRECT_TOOLS
+        or not route_matches
         or value.get("tool_name") != prepared.get("tool_name")
         or value.get("action") != prepared.get("action")
         or value.get("market") != prepared.get("market")
         or value.get("trading_mode") != prepared.get("trading_mode")
         or direct_arguments != prepared.get("canonical_arguments")
         or risk_facts != prepared.get("risk_facts")
-        or value.get("market")
-        != prepared.get("canonical_arguments", {}).get("market")
-        or value.get("trading_mode")
-        != prepared.get("canonical_arguments", {}).get("trading_mode")
         or value.get("prepared_artifact_digest")
         != prepared.get("prepared_artifact_digest")
         or value.get("execution_binding_digest")

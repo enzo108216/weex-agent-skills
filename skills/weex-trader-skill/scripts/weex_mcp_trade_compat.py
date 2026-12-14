@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import secrets
 import time
@@ -34,6 +35,7 @@ from weex_mcp_read_compat import (
 )
 from weex_order_intent_state import (
     FileManualIntentStore,
+    WALLET_TRANSFER_TOOL,
     IntentStateError,
     build_unclaimed_intent,
     claimed_execution_grant_for_recovery,
@@ -50,6 +52,7 @@ from weex_order_intent_state import (
 
 
 _PRODUCTS = frozenset({"contract", "spot"})
+_WALLET_OPERATION = {"product": "spot", "direct_tool": WALLET_TRANSFER_TOOL}
 _OUTCOME_CLASSES = frozenset(
     {
         "invocation_rejected",
@@ -301,6 +304,7 @@ class McpTradeFacade:
         self._gateway_factory = gateway_factory
         self._request_describer = request_describer
         self._gateway: Any | None = None
+        self._wallet_gateway: Any | None = None
         self._client_id_factory = client_id_factory
         self._intent_id_factory = intent_id_factory or (
             lambda: "intent_" + secrets.token_hex(16)
@@ -321,7 +325,22 @@ class McpTradeFacade:
         self._operations = _build_trade_operations(mapping, boundary)
         self._contract_versions = _candidate_contract_versions(mapping)
 
-    def _get_gateway(self) -> Any:
+    def _get_gateway(self, *, wallet: bool = False, recovery_only: bool = False) -> Any:
+        if wallet:
+            if not recovery_only and os.getenv("WEEX_WALLET_ENABLED", "false").strip().lower() != "true":
+                raise McpGatewayError("wallet_disabled", "Enable WEEX_WALLET_ENABLED=true to use Wallet transfers.")
+            if self._wallet_gateway is None:
+                self._wallet_gateway = self._gateway_factory(
+                    profile_id=self.settings.profile_id,
+                    effective_spot_base_url=self.settings.spot_base_url,
+                    effective_futures_base_url=self.settings.futures_base_url,
+                    trade_enabled=False,
+                    wallet_enabled=True,
+                    timeout_seconds=self.settings.timeout_seconds,
+                    request_locale=self.settings.locale,
+                    grant_consumer=self._intent_store,
+                )
+            return self._wallet_gateway
         if self._gateway is None:
             self._gateway = self._gateway_factory(
                 profile_id=self.settings.profile_id,
@@ -354,7 +373,25 @@ class McpTradeFacade:
             operation["legacy_key"], operation["path"], self.settings.futures_base_url,
         ) != operation["path"]:
             self._describe_operation(operation, arguments)
+        return self._preview_operation(
+            operation, arguments, expected_position=expected_position,
+        )
+
+    def preview_wallet_transfer(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        terms = dict(arguments)
+        if "biz_id" not in terms:
+            terms["biz_id"] = secrets.token_hex(16)
+        return self._preview_operation(_WALLET_OPERATION, terms)
+
+    def _preview_operation(
+        self,
+        operation: Mapping[str, Any],
+        arguments: dict[str, Any],
+        *,
+        expected_position: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
         direct_tool = str(operation["direct_tool"])
+        is_wallet = direct_tool == WALLET_TRANSFER_TOOL
         intent_id = self._intent_id_factory()
         if not isinstance(intent_id, str) or not intent_id:
             raise McpTradeCompatibilityError(
@@ -362,7 +399,7 @@ class McpTradeFacade:
                 "The manual mutation intent ID is invalid.",
             )
         try:
-            gateway = self._get_gateway()
+            gateway = self._get_gateway(wallet=is_wallet)
             prepare_options: dict[str, Any] = (
                 {"expected_account_binding": self._expected_account_binding}
                 if self._expected_account_binding is not None else {}
@@ -422,8 +459,8 @@ class McpTradeFacade:
         record = {
             "version": 2,
             "intent_id": intent_id,
-            "product": product,
-            "legacy_key": operation["legacy_key"],
+            "product": operation["product"],
+            **({"legacy_key": operation["legacy_key"]} if not is_wallet else {}),
             "direct_tool": direct_tool,
             "prepared_mutation": deepcopy(prepared),
             "prepared_artifact_digest": prepared[
@@ -443,6 +480,8 @@ class McpTradeFacade:
             "market": prepared.get("market"),
             "trading_mode": prepared.get("trading_mode"),
         }
+        if is_wallet:
+            summary["transfer"] = deepcopy(prepared["canonical_arguments"])
         order = _order_preview_summary(direct_tool, prepared["canonical_arguments"])
         if order is not None:
             summary["order"] = order
@@ -622,7 +661,9 @@ class McpTradeFacade:
             )
         if current["state"] == "CLAIMED":
             try:
-                gateway = self._get_gateway()
+                gateway = self._get_gateway(
+                    wallet=current["tool_name"] == WALLET_TRANSFER_TOOL, recovery_only=True,
+                )
                 claimed = claimed_execution_grant_for_recovery(
                     intent_id,
                     now_ms=active_now,
@@ -682,7 +723,10 @@ class McpTradeFacade:
                 message="This historical intent has no complete PreparedMutation for reconciliation.",
             )
         try:
-            result = self._get_gateway().reconcile_mutation(prepared, now_ms=active_now)
+            gateway = self._get_gateway(
+                wallet=current["tool_name"] == WALLET_TRANSFER_TOOL, recovery_only=True,
+            )
+            result = gateway.reconcile_mutation(prepared, now_ms=active_now)
             if archive_digest is not None:
                 archive = _archive_preview_for_result(current, result)
                 if archive is None or archive["archive_digest"] != archive_digest:
@@ -745,7 +789,7 @@ class McpTradeFacade:
         active_now: int,
     ) -> dict[str, Any]:
         try:
-            gateway = self._get_gateway()
+            gateway = self._get_gateway(wallet=operation["direct_tool"] == WALLET_TRANSFER_TOOL)
             if current["state"] == "UNCLAIMED":
                 grant = gateway.build_execution_grant(
                     current["prepared_mutation"],
@@ -839,6 +883,8 @@ class McpTradeFacade:
     ) -> dict[str, Any]:
         market = current.get("market")
         tool_name = current.get("tool_name")
+        if tool_name == WALLET_TRANSFER_TOOL:
+            return _WALLET_OPERATION
         product = "spot" if market == "spot" else "contract"
         candidates = sorted(
             (
@@ -1359,10 +1405,16 @@ def _project_confirm_result(
             status=status,
         )
     outcome_class = str(outcome["class"])
-    result = payload.get("result")
-    legacy_data = _project_legacy_mutation(operation, payload, outcome_class)
+    is_wallet = operation["direct_tool"] == WALLET_TRANSFER_TOOL
+    result = payload.get("data" if is_wallet else "result")
+    legacy_data = None if is_wallet else _project_legacy_mutation(operation, payload, outcome_class)
     if payload["ok"] and outcome_class == "accepted":
-        if not isinstance(result, dict):
+        if not isinstance(result, dict) or (is_wallet and (
+            payload.get("action") != "transfer_self"
+            or result.get("result") is not True
+            or not isinstance(result.get("bizId"), str)
+            or not result["bizId"]
+        )):
             return _confirm_uncertain(
                 operation,
                 code="compat_response_invalid",
@@ -1765,7 +1817,7 @@ def _project_persisted_intent_state(
         attempted = False
         disposition = "unchanged"
         review_required = False
-    return {
+    projected = {
         "ok": False,
         "status": None,
         "error": {"code": code, "message": message},
@@ -1778,6 +1830,12 @@ def _project_persisted_intent_state(
         "review_required": review_required,
         "trade_status": trade_status,
     }
+    if review_required and action == "transfer_self" and isinstance(current, dict):
+        arguments = current.get("direct_arguments")
+        biz_id = arguments.get("biz_id") if isinstance(arguments, dict) else None
+        if isinstance(biz_id, str) and biz_id:
+            projected["review_identity"] = {"biz_id": biz_id}
+    return projected
 
 
 def _archive_preview_for_result(intent: dict[str, Any], result: dict[str, Any]) -> dict[str, Any] | None:
@@ -1825,6 +1883,8 @@ def _confirm_uncertain(
 
 
 def _outcome_action(operation: dict[str, Any]) -> str:
+    if operation["direct_tool"] == WALLET_TRANSFER_TOOL:
+        return "transfer_self"
     return str(operation["direct_tool"]).removeprefix("trade_")
 
 

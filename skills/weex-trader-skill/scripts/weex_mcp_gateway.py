@@ -38,6 +38,7 @@ MAPPING_PATH = SKILL_ROOT / "references" / "mcp-capability-mapping.json"
 BOUNDARY_CONTRACT_PATH = SKILL_ROOT / "references" / "mcp-boundary-contract-v2.json"
 EXPECTED_MAPPING_VERSION = "trader-mcp-capability-v2"
 EMBEDDED_RUNTIME_PROFILE = "embedded"
+_WALLET_TRANSFER_TOOL = "wallet_transfer_self"
 PUBLIC_RUNTIME_PROFILE = "default"
 _OFFICIAL_DEMO_TOOL_PATHS = {
     "account_get_balance": "/capi/v3/account/balance",
@@ -82,7 +83,7 @@ _CALLER_FORBIDDEN_ARGUMENTS = frozenset(
         "method",
     }
 )
-_UPSTREAM_PERMISSIONS = frozenset({"spotTrading", "futuresTrading", "accountDetails"})
+_UPSTREAM_PERMISSIONS = frozenset({"spotTrading", "futuresTrading", "accountDetails", "transfer"})
 _ACCOUNT_BINDING_DOMAIN = b"weex-trader-local-mcp-account-binding-v1\0"
 _CREDENTIAL_BINDING_DOMAIN = b"weex-trader-local-mcp-credential-binding-v1\0"
 _CREDENTIAL_FINGERPRINT_DOMAIN = b"weex-trader-local-mcp-credential-v2\0"
@@ -480,6 +481,7 @@ def _select_verified_candidate(
     *,
     trade_enabled: bool,
     runtime_profile: str = EMBEDDED_RUNTIME_PROFILE,
+    wallet_enabled: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if not isinstance(mapping, dict) or mapping.get("mapping_version") != EXPECTED_MAPPING_VERSION:
         raise McpGatewayError("mcp_mapping_invalid", "The Trader MCP capability mapping version is not supported.")
@@ -538,18 +540,18 @@ def _select_verified_candidate(
     profiles = candidate.get("compatibility_profiles")
     if not isinstance(profiles, list):
         raise McpGatewayError("mcp_mapping_invalid", "The verified WEEX MCP profile matrix is invalid.")
-    seen: set[tuple[str, bool]] = set()
+    seen: set[tuple[str, bool, bool]] = set()
     selected: list[dict[str, Any]] = []
     for item in profiles:
         if (
             not isinstance(item, dict)
             or item.get("runtime_profile") not in (EMBEDDED_RUNTIME_PROFILE, PUBLIC_RUNTIME_PROFILE)
             or not isinstance(item.get("trade_enabled"), bool)
+            or not isinstance(item.get("wallet_enabled", False), bool)
         ):
             raise McpGatewayError("mcp_mapping_invalid", "The verified WEEX MCP profile matrix is invalid.")
-        enabled = item["trade_enabled"]
-        key = (item["runtime_profile"], enabled)
-        if key in seen or key == (PUBLIC_RUNTIME_PROFILE, True):
+        key = (item["runtime_profile"], item["trade_enabled"], item.get("wallet_enabled", False))
+        if key in seen or (key[0] == PUBLIC_RUNTIME_PROFILE and any(key[1:])):
             raise McpGatewayError("mcp_mapping_invalid", "The verified WEEX MCP profile matrix is invalid.")
         seen.add(key)
         if (
@@ -566,10 +568,12 @@ def _select_verified_candidate(
         ):
             if _safe_digest(item.get(field)) is None:
                 raise McpGatewayError("mcp_mapping_invalid", "The verified WEEX MCP profile digest is invalid.")
-        if key == (runtime_profile, trade_enabled):
+        if key == (runtime_profile, trade_enabled, wallet_enabled):
             selected.append(dict(item))
-    embedded_profiles = {(EMBEDDED_RUNTIME_PROFILE, False), (EMBEDDED_RUNTIME_PROFILE, True)}
-    if seen not in (embedded_profiles, embedded_profiles | {(PUBLIC_RUNTIME_PROFILE, False)}) or len(selected) != 1:
+    embedded_profiles = {(EMBEDDED_RUNTIME_PROFILE, enabled, False) for enabled in (False, True)}
+    wallet_profiles = {(EMBEDDED_RUNTIME_PROFILE, enabled, True) for enabled in (False, True)}
+    embedded = seen - {(PUBLIC_RUNTIME_PROFILE, False, False)}
+    if embedded not in (embedded_profiles, embedded_profiles | wallet_profiles) or len(selected) != 1:
         raise McpGatewayError("mcp_mapping_invalid", "The verified WEEX MCP profile matrix is incomplete.")
     return dict(candidate), selected[0]
 
@@ -659,7 +663,11 @@ def _validate_active_manifest(
         "modules": (
             ["market"]
             if expected_profile["runtime_profile"] == PUBLIC_RUNTIME_PROFILE
-            else ["account", "market", "partner", *(["trade"] if trade_enabled else [])]
+            else [
+                "account", "market", "partner",
+                *(["trade"] if trade_enabled else []),
+                *(["wallet"] if expected_profile.get("wallet_enabled", False) else []),
+            ]
         ),
         "tool_set_digest": _canonical_digest(names),
         "schema_digest": _canonical_digest(schemas),
@@ -721,7 +729,9 @@ def _validate_static_manifest(
         raise McpGatewayError("mcp_contract_mismatch", "The WEEX MCP static manifest digest does not match Trader.")
 
 
-def _validate_runtime_availability(value: Any, *, names: list[str], trade_enabled: bool) -> dict[str, Any]:
+def _validate_runtime_availability(
+    value: Any, *, names: list[str], trade_enabled: bool, wallet_enabled: bool = False,
+) -> dict[str, Any]:
     if not isinstance(value, dict) or set(value) != {
         "effective_tools",
         "private_read_ready",
@@ -730,6 +740,7 @@ def _validate_runtime_availability(value: Any, *, names: list[str], trade_enable
     }:
         raise McpGatewayError("mcp_protocol_error", "The WEEX MCP runtime availability is invalid.")
     actions = value.get("action_required")
+    mutation_enabled = trade_enabled or wallet_enabled
     if (
         value.get("effective_tools") != names
         or not isinstance(value.get("private_read_ready"), bool)
@@ -737,8 +748,13 @@ def _validate_runtime_availability(value: Any, *, names: list[str], trade_enable
         or not isinstance(actions, list)
         or not all(isinstance(item, str) and item in _RUNTIME_ACTIONS for item in actions)
         or len(actions) != len(set(actions))
-        or (value["mutation_ready"] and (not trade_enabled or actions or not value["private_read_ready"]))
-        or (not trade_enabled and (value["mutation_ready"] or actions))
+        or (
+            value["mutation_ready"] and (
+                not mutation_enabled or not value["private_read_ready"]
+                or (actions and not (trade_enabled and wallet_enabled))
+            )
+        )
+        or (not mutation_enabled and (value["mutation_ready"] or actions))
     ):
         raise McpGatewayError("mcp_protocol_error", "The WEEX MCP runtime availability is invalid.")
     return {
@@ -1241,6 +1257,7 @@ class LocalMcpGateway:
         binding_key_loader: Callable[[], str] | None = None,
         binding_key_status_loader: Callable[[], dict[str, Any]] | None = None,
         grant_consumer: Any = None,
+        wallet_enabled: bool = False,
     ) -> None:
         if profile_id is not None and (not isinstance(profile_id, str) or not profile_id):
             raise ValueError("profile_id must be a non-empty string or None.")
@@ -1251,6 +1268,7 @@ class LocalMcpGateway:
             raise ValueError("Gateway routes and locale must be non-empty strings.")
         if (
             not isinstance(trade_enabled, bool)
+            or not isinstance(wallet_enabled, bool)
             or isinstance(timeout_seconds, bool)
             or not isinstance(timeout_seconds, (int, float))
             or not math.isfinite(timeout_seconds)
@@ -1258,7 +1276,7 @@ class LocalMcpGateway:
         ):
             raise ValueError("Gateway trade mode and timeout are invalid.")
         _require_origin_only_routes(effective_spot_base_url, effective_futures_base_url)
-        if trade_enabled and profile_id is None:
+        if (trade_enabled or wallet_enabled) and profile_id is None:
             raise McpGatewayError(
                 "profile_required",
                 "A saved profile is required for private MCP tools.",
@@ -1268,6 +1286,7 @@ class LocalMcpGateway:
             candidate, expected = _select_verified_candidate(
                 self._mapping,
                 trade_enabled=trade_enabled,
+                wallet_enabled=wallet_enabled,
             )
             if profile_id is None and _has_public_composition(candidate):
                 candidate, expected = _select_verified_candidate(
@@ -1319,14 +1338,20 @@ class LocalMcpGateway:
         self._profile_loader = active_profile_loader
         self.profile_id = profile_id
         self.trade_enabled = trade_enabled
+        self.wallet_enabled = wallet_enabled
         self.effective_spot_base_url = effective_spot_base_url
         self.effective_futures_base_url = effective_futures_base_url
         self.timeout_seconds = float(timeout_seconds)
         self._runtime = runtime
         self._expected_candidate = candidate
         self._expected_manifest = expected
-        self._host_capabilities = host_capabilities
-        self._upstream_evidence = upstream_evidence
+        # These native tools are bound by the artifact and manifest pin, outside the legacy catalog.
+        self._host_capabilities = host_capabilities | {"account.spot.get_funding_balances"}
+        self._upstream_evidence = dict(upstream_evidence)
+        self._upstream_evidence.setdefault("accountDetails", "unverified")
+        if wallet_enabled:
+            self._host_capabilities |= {"wallet.spot.transfer_self"}
+            self._upstream_evidence.setdefault("transfer", "unverified")
         self._binding_key_status_loader = binding_key_status_loader or _default_binding_key_status_loader
         self._binding_key_fingerprint: str | None = None
         self._secret_provider: Any = _PublicOnlySecretProvider(runtime)
@@ -1369,7 +1394,11 @@ class LocalMcpGateway:
             "partner_timeout_seconds": self.timeout_seconds,
             "request_locale": request_locale,
         }
-        settings = runtime.Settings(trade_enabled=trade_enabled, **self._service_settings)
+        settings = runtime.Settings(
+            trade_enabled=trade_enabled,
+            **({"wallet_enabled": True} if wallet_enabled else {}),
+            **self._service_settings,
+        )
         service_arguments: dict[str, Any] = {"settings": settings, "secret_provider": self._secret_provider}
         if grant_consumer is not None:
             service_arguments["grant_consumer"] = grant_consumer
@@ -1489,7 +1518,11 @@ class LocalMcpGateway:
             names=names,
             projections=projections,
         )
-        availability = _validate_runtime_availability(dynamic, names=names, trade_enabled=self.trade_enabled)
+        if (_WALLET_TRANSFER_TOOL in tools_by_name) != self.wallet_enabled:
+            raise McpGatewayError("mcp_contract_mismatch", "The verified Local Wallet catalog does not match Trader.")
+        availability = _validate_runtime_availability(
+            dynamic, names=names, trade_enabled=self.trade_enabled, wallet_enabled=self.wallet_enabled,
+        )
         self._latest_availability = availability
         self._latest_manifests = {"active": dict(active), "static": dict(static)}
         return tools_by_name
@@ -1576,7 +1609,9 @@ class LocalMcpGateway:
         metadata_value = tool.get("_meta")
         weex_metadata = metadata_value.get("com.weex/mcp") if isinstance(metadata_value, dict) else None
         module = weex_metadata.get("module") if isinstance(weex_metadata, dict) else None
-        if module not in {"market", "account", "partner", "trade"}:
+        if module not in {"market", "account", "partner", "trade"} and (
+            module != "wallet" or tool.get("name") != _WALLET_TRANSFER_TOOL
+        ):
             raise McpGatewayError("mcp_contract_mismatch", "The WEEX MCP tool module is invalid.")
         return module
 
@@ -1719,7 +1754,7 @@ class LocalMcpGateway:
         require_current_deadline(monitor_deadline_ms)
         tools = self._fresh_preflight()
         tool = tools.get(name)
-        if tool is None or self._tool_module(tool) != "trade":
+        if tool is None or self._tool_module(tool) not in {"trade", "wallet"}:
             raise McpGatewayError("unsupported_tool", "The typed mutation tool is not in the verified Local catalog.")
         self._require_official_demo_operation(name, arguments, prove_route=True)
         request_id = self._next_id("prepare")
@@ -1849,7 +1884,7 @@ class LocalMcpGateway:
                 "WEEX MCP returned an invalid prepared mutation.",
             )
         tool = self._tools.get(tool_name)
-        if tool is None or self._tool_module(tool) != "trade":
+        if tool is None or self._tool_module(tool) not in {"trade", "wallet"}:
             raise McpGatewayError(
                 "unsupported_tool",
                 "The prepared mutation tool is not in the verified Local Trade catalog.",
@@ -1995,7 +2030,7 @@ class LocalMcpGateway:
             raise McpGatewayError("invalid_arguments", "The saved mutation contract does not support reconciliation.")
         tool_name = prepared_mutation["tool_name"]
         tool = self._fresh_preflight().get(tool_name)
-        if tool is None or self._tool_module(tool) != "trade":
+        if tool is None or self._tool_module(tool) not in {"trade", "wallet"}:
             raise McpGatewayError("unsupported_tool", "The prepared mutation tool is not in the verified Local Trade catalog.")
         self._require_official_demo_operation(tool_name, prepared_mutation)
         context = self._context(
@@ -2084,7 +2119,7 @@ class LocalMcpGateway:
         if tool is None:
             raise McpGatewayError("unsupported_tool", "The typed MCP tool is not in the verified Local catalog.")
         module = self._tool_module(tool)
-        if module == "trade":
+        if module in {"trade", "wallet"}:
             if not isinstance(execution_grant, self._runtime.ExecutionGrant):
                 raise McpGatewayError(
                     "execution_grant_required", "A verified execution grant is required for Direct mutation."

@@ -15,6 +15,59 @@ if str(SCRIPTS) not in sys.path:
 import weex_spot_api as spot
 
 
+class SpotWalletCommandsTests(unittest.TestCase):
+    def test_native_funding_command_keeps_exact_amounts_in_private_output(self) -> None:
+        args = spot.build_parser().parse_args(["funding-balances", "--coin", "USDT"])
+        client = mock.Mock()
+        rows = [{"asset": "USDT", "balance": "10.000000010", "available": "10.000000010",
+                 "frozen": "0", "locked": "0"}]
+        client.funding_balances.return_value = {"ok": True, "data": {"balances": rows}}
+        with mock.patch.object(spot, "output_json") as output:
+            self.assertEqual(spot.cmd_funding_balances(args, client), 0)
+        client.funding_balances.assert_called_once_with(coin="USDT")
+        payload = output.call_args.args[0]
+        self.assertEqual(payload["result"]["balances"], rows)
+        self.assertTrue(payload["environment"]["uses_real_funds"])
+        self.assertIn("user_environment_prefix", payload)
+
+    def test_native_wallet_command_prepares_only_and_displays_exact_terms(self) -> None:
+        args = spot.build_parser().parse_args([
+            "preview-wallet-transfer", "--from-account-type", "FUNDING",
+            "--to-account-type", "SPOT", "--coin", "USDT", "--amount", "0.00000001",
+        ])
+        summary = {"transfer": {"from_account_type": "FUNDING", "to_account_type": "SPOT",
+                                "coin": "USDT", "amount": "0.00000001", "biz_id": "testtransferid00"}}
+        client = mock.Mock()
+        client.preview_wallet_transfer.return_value = {
+            "ok": True, "summary": summary, "risk": {"same_uid": True},
+            "intent_id": "intent-1", "risk_signature": "sha256:" + "1" * 64, "expires_at": 10_000,
+        }
+        with mock.patch.object(spot, "output_json") as output:
+            self.assertEqual(spot.cmd_preview_wallet_transfer(args, client), 0)
+        client.preview_wallet_transfer.assert_called_once_with(
+            {name: value for name, value in summary["transfer"].items() if name != "biz_id"},
+        )
+        client.confirm_trade_intent.assert_not_called()
+        payload = output.call_args.args[0]
+        self.assertEqual(payload["mutation_preview"]["summary"], summary)
+        self.assertTrue(payload["confirmation_required"])
+        self.assertEqual(payload["intent_id"], "intent-1")
+
+    def test_funding_and_wallet_are_private_commands(self) -> None:
+        parser = spot.build_parser()
+        self.assertIn("funding-balances", parser.format_help())
+        self.assertIn("preview-wallet-transfer", parser.format_help())
+        funding = parser.parse_args(["funding-balances", "--coin", "USDT"])
+        wallet = parser.parse_args([
+            "preview-wallet-transfer", "--from-account-type", "FUNDING",
+            "--to-account-type", "SPOT", "--coin", "USDT", "--amount", "0.00000001",
+        ])
+        self.assertTrue(spot.command_requires_auth(funding))
+        self.assertTrue(spot.command_requires_auth(wallet))
+        self.assertEqual(wallet.amount, "0.00000001")
+        self.assertFalse(hasattr(wallet, "confirm_live"))
+
+
 class SpotManualMutationTests(unittest.TestCase):
     def client(self, facade):
         return spot.WeexSpotClient(

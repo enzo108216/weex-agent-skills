@@ -351,7 +351,7 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(payload["mapping_version"], "trader-mcp-capability-v2")
 
         candidate = payload["verified_mcp_candidate"]
-        source_commit = "e5e581f0deee20cd5c7caaea3d5bc5b4447893a3"
+        source_commit = "0b33fb56a79c585979150bf462396049e53ecd25"
         self.assertEqual(
             {
                 key: candidate[key]
@@ -377,8 +377,8 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(
             candidate["distribution_sha256"],
             {
-                "wheel": "5fb6a0f365341e7a37934d43961a674422cbc30c863f96b2546190edd07aee20",
-                "sdist": "f3efa79c49b9a70d26ed9bbe9e0e3683f11c777dfc5130393515b91b32ef4853",
+                "wheel": "e9487faabe7900374503c06f3a0cefe78577daf3bc405945c83bc3524bc40279",
+                "sdist": "8cc562c69efc706a23b4c04ff48d47048326ef43743dad420c208561294d0a16",
             },
         )
         for digest in candidate["distribution_sha256"].values():
@@ -426,46 +426,48 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         )
 
         expected_profiles = {
-            ("embedded", False): {
-                "tool_count": 31,
-                "tool_set_digest": "sha256:5243852221e5444f54531937befec646116795794cf6875ba3166cddd5b424e6",
-                "schema_digest": "sha256:08af81a77f72176c01eb05cbc700583daae87498a0b49f30af8642961167c251",
-                "manifest_digest": "sha256:572a3b76f483edcf22dc9b04e89b2d9684023e5295bc5b7a5c7c79bacf898d45",
-                "boundary_static_manifest_digest": "sha256:91f7dacb1b3e7a1cdb39a5d21c8eed29324c3a35052cbed2319d37f8ac76ad44",
+            ("embedded", False, False): {
+                "tool_count": 32,
+                "tool_set_digest": "sha256:d64b85d412ed7a8839a0c8568e1b31a61a78a378e2ea08b7ec59a36441466620",
+                "schema_digest": "sha256:b229235e6b7eb38a8e2d983acba0a6cddf32077fd232159a1abc0ab820a19c28",
+                "manifest_digest": "sha256:c01b92e5758ecffdca90c9b37e9b807024eff4088f63aa04410874fc430db0b8",
+                "boundary_static_manifest_digest": "sha256:53ab3a04ee824e94a389f9d46ff1ef0e718f1d1980c2f9bf55a820f004e055a8",
             },
-            ("embedded", True): {
-                "tool_count": 45,
-                "tool_set_digest": "sha256:246242baa02e371244c55fa3bb94747f2df3222d189796b29a1ec0280c4f2b59",
-                "schema_digest": "sha256:b37138347e9d82c96b796e6e0d4086e53ab78d171d170878fcd6523ef566e7da",
-                "manifest_digest": "sha256:5d4a0a397774e62aa2aef2430bdc00461de07f27a6ee9cb09b388dc4ac86cc11",
-                "boundary_static_manifest_digest": "sha256:60a87c18f7ab9a7eaba012f89888dfb76e020bbd6d4b383c36e938a428f56bca",
+            ("embedded", False, True): {
+                "tool_count": 33,
+                "tool_set_digest": "sha256:e23770e56c7f242450f94ab6f121d6203e4cb3b56723d9d700f289acd2bd1774",
+                "schema_digest": "sha256:80323e55be7df905c44c4eb95555f37e99952f3f99f4608db9fa2568bdfc39fd",
+                "manifest_digest": "sha256:69358a2f695a6b0e5bff595b4e319230b9f69dd12862d3f2d71829a0f047ee35",
+                "boundary_static_manifest_digest": "sha256:9f0c1a49fb82d3c0aea4f563c4bf81b2f2260191d88b7d7781c9697b98701934",
+            },
+            ("embedded", True, False): {
+                "tool_count": 46,
+                "tool_set_digest": "sha256:17af3a61db237808d32c1ed6b108da95838bc6930556fbf95ff1bd6fc44cc869",
+                "schema_digest": "sha256:b395dc665a12206d59387667f35ab8710aa77b023220dc3f3774f7d750150e15",
+                "manifest_digest": "sha256:ac4822e9cb40a3265c0943551aee4fe421814f33328207dd2ebe75aa44074785",
+                "boundary_static_manifest_digest": "sha256:50d968315a0d7bb4f5515a99afe26e372c39f2b06a5a3fb436205a72e1cf280a",
+            },
+            ("embedded", True, True): {
+                "tool_count": 47,
+                "tool_set_digest": "sha256:9a42a97b570fefee183285d3a783217ec4010deb5a07581d3c7eff62035f3c9f",
+                "schema_digest": "sha256:c374a1db57bbedad73fec79873d5b608fd9c1c70fb0f5a29905db730833f187c",
+                "manifest_digest": "sha256:454c674d0366aefad27cd09da1116158bbe653df0fa65e3769156903ec884236",
+                "boundary_static_manifest_digest": "sha256:4c70da1df5748a3cf8afccf2219021b99617bfa9a5698856e287e265963b9d93",
             },
         }
         profiles = candidate["compatibility_profiles"]
-        self.assertEqual(len(profiles), 2)
+        self.assertEqual(len(profiles), 4)
         actual_profiles = {
-            (item["runtime_profile"], item["trade_enabled"]): {
-                "tool_count": item["tool_count"],
-                "tool_set_digest": item["tool_set_digest"],
-                "schema_digest": item["schema_digest"],
-                "manifest_digest": item["manifest_digest"],
-                "boundary_static_manifest_digest": item[
-                    "boundary_static_manifest_digest"
-                ],
+            (item["runtime_profile"], item["trade_enabled"], item["wallet_enabled"]): {
+                key: item[key]
+                for key in (
+                    "tool_count", "tool_set_digest", "schema_digest",
+                    "manifest_digest", "boundary_static_manifest_digest",
+                )
             }
             for item in profiles
         }
         self.assertEqual(actual_profiles, expected_profiles)
-        for field in (
-            "tool_set_digest",
-            "schema_digest",
-            "manifest_digest",
-            "boundary_static_manifest_digest",
-        ):
-            values = {item[field] for item in profiles}
-            self.assertEqual(len(values), 2)
-            for value in values:
-                self.assertRegex(value, r"^sha256:[0-9a-f]{64}$")
 
         extension = [
             item

@@ -214,13 +214,14 @@ class FakeGateway:
         if self.prepare_error is not None:
             raise self.prepare_error
         self.prepares.append((name, copy.deepcopy(arguments)))
-        action = name.removeprefix("trade_")
+        is_wallet = name == "wallet_transfer_self"
+        action = "transfer_self" if is_wallet else name.removeprefix("trade_")
         return {
             "contract_version": "1",
             "tool_name": name,
             "action": action,
-            "market": arguments["market"],
-            "trading_mode": arguments["trading_mode"],
+            "market": "spot" if is_wallet else arguments["market"],
+            "trading_mode": "live" if is_wallet else arguments["trading_mode"],
             "canonical_arguments": copy.deepcopy(arguments),
             "canonical_arguments_digest": "sha256:" + "1" * 64,
             "risk_facts_digest": "sha256:" + "2" * 64,
@@ -516,6 +517,82 @@ class McpTradeCompatTests(unittest.TestCase):
         self.assertEqual(description["method"], "POST")
         self.assertEqual(calls[0]["name"], "trade_place_order")
         self.assertEqual(calls[0]["arguments"]["client_order_id"], "stable-id")
+
+    def test_wallet_dispatches_saved_terms_only_after_confirmation(self) -> None:
+        terms = {"from_account_type": "FUNDING", "to_account_type": "SPOT",
+                 "coin": "USDT", "amount": "0.00000001", "biz_id": "testtransferid00"}
+        receipt = {"bizId": "openapi_testtransferid00", "result": True, "transferId": None}
+        gateway = FakeGateway([{
+            "ok": True, "action": "transfer_self", "data": receipt,
+            "outcome": {"class": "accepted", "write_attempted": True, "grant_disposition": "accepted"},
+        }])
+        with mock.patch.dict("os.environ", {"WEEX_WALLET_ENABLED": "true"}), self.facade(gateway) as (facade, kernel):
+            preview = facade.preview_wallet_transfer(terms)
+            self.assertTrue(preview["ok"], preview)
+            self.assertEqual(preview["summary"]["transfer"], terms)
+            self.assertEqual(kernel.intent["direct_arguments"], terms)
+            self.assertEqual(kernel.intent["state"], "UNCLAIMED")
+            self.assertEqual(gateway.calls, [])
+            self.assertFalse(gateway.init_kwargs["trade_enabled"])
+            self.assertTrue(gateway.init_kwargs["wallet_enabled"])
+            result = facade.confirm_intent(
+                intent_id=preview["intent_id"],
+                prepared_artifact_digest=preview["risk_signature"],
+            )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["data"], receipt)
+        self.assertEqual(gateway.calls, [("wallet_transfer_self", terms)])
+        self.assertIs(gateway.execution_grants[0], kernel.grant)
+
+    def test_wallet_disabled_at_confirm_does_not_issue_a_grant_or_send(self) -> None:
+        terms = {"from_account_type": "FUNDING", "to_account_type": "UNIMARGIN",
+                 "coin": "USDT", "amount": "1.25"}
+        gateway = FakeGateway()
+        with self.facade(gateway) as (facade, kernel):
+            with mock.patch.dict("os.environ", {"WEEX_WALLET_ENABLED": "false"}):
+                result = facade.preview_wallet_transfer(terms)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["error"]["code"], "wallet_disabled")
+            self.assertEqual(gateway.prepares, [])
+            self.assertIsNone(kernel.intent)
+            with mock.patch.dict("os.environ", {"WEEX_WALLET_ENABLED": "true"}):
+                preview = facade.preview_wallet_transfer(terms)
+            self.assertTrue(preview["ok"], preview)
+            self.assertRegex(kernel.intent["direct_arguments"]["biz_id"], "^[0-9a-f]{32}$")
+            with mock.patch.dict("os.environ", {"WEEX_WALLET_ENABLED": "false"}):
+                denied = facade.confirm_intent(
+                    intent_id=preview["intent_id"],
+                    prepared_artifact_digest=preview["risk_signature"],
+                )
+            self.assertFalse(denied["ok"])
+            self.assertEqual(denied["error"]["code"], "wallet_disabled")
+            self.assertEqual(kernel.intent["state"], "UNCLAIMED")
+            self.assertIsNone(kernel.grant)
+            self.assertEqual(gateway.calls, [])
+
+    def test_uncertain_wallet_can_be_reviewed_after_disabling_writes(self) -> None:
+        terms = {"from_account_type": "FUNDING", "to_account_type": "UNIMARGIN",
+                 "coin": "USDT", "amount": "1.25", "biz_id": "testtransferid00"}
+        gateway = FakeGateway([{
+            "ok": False, "action": "transfer_self", "error": {"code": "write_outcome_unknown"},
+            "outcome": {"class": "unknown", "write_attempted": True, "grant_disposition": "review_required"},
+        }])
+        gateway.reconciliation_status = "MANUAL_REVIEW_REQUIRED"
+        with self.facade(gateway) as (facade, kernel):
+            with mock.patch.dict("os.environ", {"WEEX_WALLET_ENABLED": "true"}):
+                preview = facade.preview_wallet_transfer(terms)
+                confirmed = facade.confirm_intent(
+                    intent_id=preview["intent_id"],
+                    prepared_artifact_digest=preview["risk_signature"],
+                )
+            self.assertTrue(confirmed["review_required"])
+            with mock.patch.dict("os.environ", {"WEEX_WALLET_ENABLED": "false"}):
+                review = facade.reconcile_intent(preview["intent_id"])
+            self.assertEqual(review["error"]["code"], "manual_review_required")
+            self.assertEqual(review["review_identity"], {"biz_id": "testtransferid00"})
+            self.assertEqual(kernel.intent["reconciliation"]["status"], "MANUAL_REVIEW_REQUIRED")
+            self.assertEqual(gateway.calls, [("wallet_transfer_self", terms)])
+            self.assertEqual(len(gateway.reconciliations), 1)
 
     def test_preview_prepares_direct_and_persists_complete_unclaimed_intent(self) -> None:
         gateway = FakeGateway([])

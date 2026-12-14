@@ -178,6 +178,21 @@ class WeexSpotClient:
         self.mcp_trade_settings_factory = mcp_trade_settings_factory
         self.mcp_trade_facade = mcp_trade_facade
 
+    def _read_facade(self) -> McpReadFacade:
+        if self.mcp_read_settings is None and self.mcp_read_settings_factory is not None:
+            self.mcp_read_settings = self.mcp_read_settings_factory()
+        if self.mcp_read_facade is None and self.mcp_read_settings is not None:
+            self.mcp_read_facade = McpReadFacade(settings=self.mcp_read_settings)
+        if self.mcp_read_facade is None:
+            raise McpReadCompatibilityError("mcp_read_unavailable", "The verified MCP read facade is not configured.")
+        return self.mcp_read_facade
+
+    def funding_balances(self, *, coin: str | None = None) -> Dict[str, Any]:
+        try:
+            return self._read_facade().funding_balances(coin=coin)
+        except McpReadCompatibilityError as exc:
+            return {"ok": False, "status": None, "error": {"code": exc.code, "message": exc.message}}
+
     def read_endpoint(
         self,
         *,
@@ -189,20 +204,7 @@ class WeexSpotClient:
         if is_mutating(endpoint):
             raise SystemExit("Trade endpoints are not available through the read-only MCP facade.")
         try:
-            if self.mcp_read_settings is None and self.mcp_read_settings_factory is not None:
-                self.mcp_read_settings = self.mcp_read_settings_factory()
-            if self.mcp_read_facade is None and self.mcp_read_settings is not None:
-                self.mcp_read_facade = McpReadFacade(settings=self.mcp_read_settings)
-            if self.mcp_read_facade is None:
-                return {
-                    "ok": False,
-                    "status": None,
-                    "error": {
-                        "code": "mcp_read_unavailable",
-                        "message": "The verified MCP read facade is not configured.",
-                    },
-                }
-            return self.mcp_read_facade.execute(
+            return self._read_facade().execute(
                 product="spot",
                 endpoint=endpoint,
                 query=query,
@@ -229,6 +231,18 @@ class WeexSpotClient:
         if preview.get("ok") is not True:
             return preview
         return self.confirm_trade_preview(preview["preview"])
+
+    def preview_wallet_transfer(self, arguments: Dict[str, str]) -> Dict[str, Any]:
+        try:
+            if self.mcp_trade_facade is None and self.mcp_trade_settings_factory is not None:
+                self.mcp_trade_facade = McpTradeFacade(settings=self.mcp_trade_settings_factory())
+            if self.mcp_trade_facade is None:
+                raise McpTradeCompatibilityError(
+                    "mcp_trade_unavailable", "The verified MCP mutation facade is not configured.",
+                )
+            return self.mcp_trade_facade.preview_wallet_transfer(arguments)
+        except McpTradeCompatibilityError as exc:
+            return {"ok": False, "status": None, "error": {"code": exc.code, "message": exc.message}}
 
     def preview_trade_endpoint(
         self,
@@ -521,7 +535,7 @@ def generate_client_order_id() -> str:
 def command_requires_auth(args: argparse.Namespace) -> bool:
     if args.command == "call":
         return ENDPOINTS[args.endpoint].requires_auth
-    return args.command in {"place-order"}
+    return args.command in {"place-order", "funding-balances", "preview-wallet-transfer"}
 
 
 def resolve_runtime_profile(
@@ -599,6 +613,40 @@ def cmd_ticker(args: argparse.Namespace, client: WeexSpotClient) -> int:
         confirm_live=False,
         pretty=args.pretty,
     )
+
+
+def cmd_funding_balances(args: argparse.Namespace, client: WeexSpotClient) -> int:
+    response = client.funding_balances(coin=args.coin)
+    payload = {
+        "ok": response["ok"],
+        "status": response.get("status"),
+        "result": response.get("data" if response["ok"] else "error"),
+    }
+    add_environment_context(payload, private_environment())
+    output_json(payload, args.pretty)
+    return 0 if response["ok"] else 1
+
+
+def cmd_preview_wallet_transfer(args: argparse.Namespace, client: WeexSpotClient) -> int:
+    fields = ("from_account_type", "to_account_type", "coin", "amount", "biz_id", "params")
+    response = client.preview_wallet_transfer({
+        field: getattr(args, field) for field in fields if getattr(args, field) is not None
+    })
+    payload = {"ok": response["ok"], "status": response.get("status")}
+    if response["ok"]:
+        payload.update({
+            "mutation_preview": {"summary": response["summary"], "risk": response["risk"]},
+            "confirmation_required": True,
+            "trading_mode": "live",
+            "intent_id": response["intent_id"],
+            "risk_signature": response["risk_signature"],
+            "expires_at": response["expires_at"],
+        })
+    else:
+        payload["error"] = response.get("error")
+    add_environment_context(payload, private_environment())
+    output_json(payload, args.pretty)
+    return 0 if response["ok"] else 1
 
 
 def cmd_place_order(args: argparse.Namespace, client: WeexSpotClient) -> int:
@@ -691,6 +739,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ticker.add_argument("--symbol", required=True, help="Trading pair symbol, for example BTCUSDT")
     p_ticker.add_argument("--pretty", action="store_true", help="Pretty-print JSON output for easier reading")
 
+    p_funding = sub.add_parser("funding-balances", help="Read the saved profile's Funding balances")
+    p_funding.add_argument("--coin", help="Optional asset code; omit for all returned assets")
+    p_funding.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
+
+    p_wallet = sub.add_parser("preview-wallet-transfer", help="Prepare a transfer within the saved profile's UID")
+    accounts = ("FUNDING", "SPOT", "UNIMARGIN")
+    p_wallet.add_argument("--from-account-type", required=True, choices=accounts)
+    p_wallet.add_argument("--to-account-type", required=True, choices=accounts)
+    p_wallet.add_argument("--coin", required=True)
+    p_wallet.add_argument("--amount", required=True, help="Exact amount as a positive decimal string")
+    p_wallet.add_argument("--biz-id", help="Optional WEEX transfer business ID")
+    p_wallet.add_argument("--params", help="Optional transfer remark")
+    p_wallet.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
+
     p_place = sub.add_parser(
         "place-order",
         help="Convenience wrapper for the live spot PlaceOrder doc",
@@ -740,11 +802,11 @@ def main() -> int:
         or DEFAULT_BASE_URL
     )
     base_url = args.base_url or saved_route
-    mutating = args.command in {"place-order"} or (
+    mutating = args.command in {"place-order", "preview-wallet-transfer"} or (
         args.command == "call" and is_mutating(ENDPOINTS[args.endpoint])
     )
     trade_route_override = args.base_url
-    if mutating and not args.dry_run and trade_route_override:
+    if mutating and not dry_run and trade_route_override:
         try:
             same_route = validate_weex_base_url(
                 base_url, label="spot base URL", normalize_default_port=True,
@@ -793,6 +855,10 @@ def main() -> int:
         return cmd_ticker(args, client)
     if args.command == "place-order":
         return cmd_place_order(args, client)
+    if args.command == "funding-balances":
+        return cmd_funding_balances(args, client)
+    if args.command == "preview-wallet-transfer":
+        return cmd_preview_wallet_transfer(args, client)
     return 1
 
 

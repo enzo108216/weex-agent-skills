@@ -81,7 +81,10 @@ class MatrixDriverTests(unittest.TestCase):
             mapping_path = refs / "mcp-capability-mapping.json"
             mapping = json.loads((original / mapping_path.name).read_text(encoding="utf-8"))
             profiles = mapping["verified_mcp_candidate"]["compatibility_profiles"]
-            profiles[:] = [profile for profile in profiles if profile["runtime_profile"] != "default"]
+            profiles[:] = [
+                profile for profile in profiles
+                if profile["runtime_profile"] != "default" and not profile.get("wallet_enabled", False)
+            ]
             public = dict(profiles[0], runtime_profile="default", trade_enabled=False, tool_count=13)
             profiles.append(public)
             for kind in ("local_user", "embedded"):
@@ -98,6 +101,34 @@ class MatrixDriverTests(unittest.TestCase):
                 driver._read_pin(trader)
             profiles[0]["runtime_profile"] = "embedded"
             profiles.append(public)
+            mapping_path.write_text(json.dumps(mapping), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "compatibility profile"):
+                driver._read_pin(trader)
+
+    def test_wallet_extensions_do_not_change_the_read_trade_rollback_profiles(self) -> None:
+        driver = importlib.import_module("verify_mcp_contract_matrix")
+        original = SCRIPTS.parent / "references"
+        with tempfile.TemporaryDirectory() as directory:
+            trader = Path(directory)
+            refs = trader / "references"
+            refs.mkdir()
+            for name in ("mcp-compat-field-inventory-v1.json", "mcp-compat-field-source-matrix-v1.json"):
+                shutil.copyfile(original / name, refs / name)
+            mapping_path = refs / "mcp-capability-mapping.json"
+            mapping = json.loads((original / mapping_path.name).read_text(encoding="utf-8"))
+            off = [
+                profile for profile in mapping["verified_mcp_candidate"]["compatibility_profiles"]
+                if profile["runtime_profile"] == "embedded" and not profile.get("wallet_enabled", False)
+            ]
+            on = [dict(profile, wallet_enabled=True, tool_count=profile["tool_count"] + 1) for profile in off]
+            mapping["verified_mcp_candidate"]["compatibility_profiles"] = off + on
+            mapping_path.write_text(json.dumps(mapping), encoding="utf-8")
+            try:
+                profiles = driver._read_pin(trader)["profiles"]
+            except ValueError as exc:
+                self.fail(str(exc))
+            self.assertEqual(profiles, {profile["trade_enabled"]: profile for profile in off})
+            mapping["verified_mcp_candidate"]["compatibility_profiles"].pop()
             mapping_path.write_text(json.dumps(mapping), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "compatibility profile"):
                 driver._read_pin(trader)

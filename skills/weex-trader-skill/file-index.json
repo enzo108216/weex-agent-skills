@@ -75,6 +75,8 @@
       "when": [
         "spot market data",
         "spot balances",
+        "funding balances",
+        "previewing a transfer between wallets of the saved account",
         "spot order placement",
         "allowlisted spot endpoint-key compatibility access"
       ],
@@ -89,7 +91,9 @@
         "list-endpoints",
         "call",
         "ticker",
-        "place-order"
+        "place-order",
+        "funding-balances",
+        "preview-wallet-transfer"
       ]
     },
     "scripts/weex_partner_api.py": {

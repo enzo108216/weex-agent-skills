@@ -124,6 +124,23 @@ List only the official simulated futures endpoints:
 python3 scripts/weex_contract_api.py list-endpoints --group sim --pretty
 ```
 
+## Funding and Wallet
+
+With a saved profile and an API key with Account Details permission, query the Funding account. Omit `--coin` to return all assets available from the endpoint. Amounts are decimal strings in each asset's units.
+
+```bash
+python3 scripts/weex_spot_api.py --profile main funding-balances --coin USDT --pretty
+```
+
+A Wallet transfer uses the same saved profile's signed account and requires the key's Transfer permission. Set `WEEX_WALLET_ENABLED=true` in the process environment for both preview and confirmation. Wallet is independent of order trading and is available for real funds only. Source and destination must differ; use `FUNDING`, `SPOT`, or `UNIMARGIN` (Futures). The preview shows the exact bound transfer terms and business ID.
+
+```bash
+python3 scripts/weex_spot_api.py --profile main preview-wallet-transfer --from-account-type FUNDING --to-account-type SPOT --coin USDT --amount 1.25 --pretty
+python3 scripts/weex_trade_guard.py confirm-mutation --intent-id '<intent_id>' --risk-signature '<risk_signature>' --trading-mode live --confirm-live --pretty
+```
+
+Preview does not send a transfer. Confirm after the user explicitly accepts those terms. Use `reconcile-intent` on uncertainty: Wallet requires manual review, with no automatic resend or inference from a balance change. The same manual intent slot and audit rules apply.
+
 ## Trading Commands
 
 For two-stage mutations, configure a different API route on the saved profile

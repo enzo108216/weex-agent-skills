@@ -73,7 +73,9 @@
           "list-endpoints",
           "call",
           "ticker",
-          "place-order"
+          "place-order",
+          "funding-balances",
+          "preview-wallet-transfer"
         ],
         "needs_profile_for_private": true
       },
@@ -216,6 +218,15 @@
       "check spot balance": [
         "scripts/weex_spot_api.py",
         "scripts/weex_profile_store.py"
+      ],
+      "check funding balance": [
+        "scripts/weex_spot_api.py",
+        "scripts/weex_profile_store.py"
+      ],
+      "preview or confirm a same-UID Wallet transfer": [
+        "scripts/weex_spot_api.py",
+        "scripts/weex_trade_guard.py",
+        "references/script-operations.md"
       ],
       "execute an allowlisted Partner query": [
         "scripts/weex_partner_api.py",

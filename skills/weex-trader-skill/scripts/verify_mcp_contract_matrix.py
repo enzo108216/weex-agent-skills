@@ -153,11 +153,15 @@ def _read_pin(trader: Path) -> dict[str, Any]:
             raise ValueError(f"Trader revision has a mismatched {field}")
     profiles = {}
     public_seen = False
+    wallet_modes = set()
     for profile in pin["compatibility_profiles"]:
         mode = profile["trade_enabled"]
         kind = profile.get("runtime_profile")
+        wallet = profile.get("wallet_enabled", False)
         if (
             type(mode) is not bool
+            or type(wallet) is not bool
+            or (wallet and kind != "embedded")
             or kind not in ("local_user", "embedded", "default")
             or not _is_digest(profile["manifest_digest"])
             or not _is_digest(profile["boundary_static_manifest_digest"])
@@ -170,12 +174,20 @@ def _read_pin(trader: Path) -> dict[str, Any]:
             # This matrix compares the Skill's read/Trade compositions. The public
             # composition is verified separately against the installed wheel.
             continue
+        if wallet:
+            if mode in wallet_modes:
+                raise ValueError("Trader revision has invalid compatibility profile evidence")
+            wallet_modes.add(mode)
+            # Rollback probes use the wallet-off read and Trade compositions.
+            continue
         if mode in profiles:
             raise ValueError("Trader revision has invalid compatibility profile evidence")
         profiles[mode] = profile
-    if set(profiles) != set(_MODES):
+    if set(profiles) != set(_MODES) or (wallet_modes and wallet_modes != set(_MODES)):
         raise ValueError("Trader revision is missing a compatibility profile")
-    if profiles[False]["runtime_profile"] != profiles[True]["runtime_profile"]:
+    if profiles[False]["runtime_profile"] != profiles[True]["runtime_profile"] or (
+        wallet_modes and profiles[False]["runtime_profile"] != "embedded"
+    ):
         raise ValueError("Trader revision mixes compatibility profiles")
     return {
         "version": pin["package_version"],

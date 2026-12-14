@@ -125,6 +125,20 @@ class McpReadCompatTests(unittest.TestCase):
             mapping_loader=lambda: copy.deepcopy(self.mapping),
         )
 
+    def test_funding_balances_use_only_the_bound_private_coin_query(self) -> None:
+        balances = [{"asset": "USDT", "balance": "1.23000000", "available": "1.23",
+                     "frozen": "0", "locked": "0"}]
+        gateway = FakeGateway({"ok": True, "data": {"balances": balances}})
+        facade = self.facade(gateway)
+        self.assertEqual(facade.funding_balances(coin="USDT")["data"]["balances"], balances)
+        self.assertEqual(facade.funding_balances()["data"]["balances"], balances)
+        self.assertEqual(gateway.calls, [
+            ("account_get_funding_balances", {"coin": "USDT"}),
+            ("account_get_funding_balances", {}),
+        ])
+        with self.assertRaises(self.compat.McpReadCompatibilityError):
+            self.facade(gateway, profile_id=None).funding_balances()
+
     def test_mapping_read_inventory_and_spot_aliases_are_frozen(self) -> None:
         read_entries = [
             entry
