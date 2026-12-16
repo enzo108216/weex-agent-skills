@@ -12,11 +12,11 @@
     "package_version": "0.1.0",
     "tool_contract_version": "2",
     "manifest_version": 2,
-    "source_commit": "0b33fb56a79c585979150bf462396049e53ecd25",
+    "source_commit": "16f2aef0f99711bd47f148537bb39dceb0e35f2e",
     "publication_status": "unpublished",
     "distribution_sha256": {
-      "wheel": "e9487faabe7900374503c06f3a0cefe78577daf3bc405945c83bc3524bc40279",
-      "sdist": "8cc562c69efc706a23b4c04ff48d47048326ef43743dad420c208561294d0a16"
+      "wheel": "eb4e7b0027dd944a0b4ae47af8aa02e444cc7f1a39e5b8e7898c00689200de2d",
+      "sdist": "51068c456825287c2a74ce3d679cec86cfaafce277eaab33011b211b025d4376"
     },
     "installed_files_sha256": {
       "weex_mcp-0.1.0.dist-info/METADATA": "989978e969d174c4d0ede391a649c1089abd636949763af423d6091e0495fb34",
@@ -58,7 +58,7 @@
       "weex_mcp/tool_registry.py": "0144eee85ac6d3bcb8fa3652f4701cf6dc73e9483557b13c34387b786dba7ec5",
       "weex_mcp/tools/__init__.py": "e62ea4c283f2e39d43873fa4552d32630d109f236c61282f4494871bba20bb4f",
       "weex_mcp/tools/account.py": "c20b056049263040a75b3defabb96579e0f0a031d3e10afb7a55665eec8a6e20",
-      "weex_mcp/tools/broker_management.py": "980fb051ba817a7c034a7b25d94fe6c4bb5a8c7ba62e4c94d1a1dabc20ed6b49",
+      "weex_mcp/tools/broker_management.py": "f7fddedc3fedc12fa29cdf14b701f1efd29b2c716d94a79ff35a6d0e269deb8d",
       "weex_mcp/tools/broker_oauth.py": "f7f7903500b2a3b2b180974c6586a94d13e70ec1af8b26b23a3d45ca18c1c3a5",
       "weex_mcp/tools/market.py": "ce8b5eb7c1c7f0f091a4232258a75281dcd1fcaa258c3b8591cfa302973c6f1c",
       "weex_mcp/tools/partner.py": "6896f56f33a27bbe803ce42895a44d785ec6aced5ac5b75e63781ef31b9b358e",

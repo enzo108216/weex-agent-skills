@@ -246,6 +246,8 @@ For Spot transfer records (`spot.account.transfer_records`), `after` is the lowe
 
 Trader checks whether the installed MCP package matches the version and hashes pinned by the installed Skill. Preflight reports a missing or mismatched package without installing it. An older matching pair does not check for newer releases.
 
+For the current `weex-mcp 0.1.0` candidate, use the source commit and wheel SHA-256 recorded in the [artifact pin](mcp-capability-mapping.json). The version in the filename alone does not identify a matching wheel.
+
 For an unpublished candidate, obtain the matching Skill and verified wheel together. A release bundle places the wheel beside the Trader Skill's `requirements.lock`. From that directory, use the same Python interpreter for setup and the offline check:
 
 ```bash
