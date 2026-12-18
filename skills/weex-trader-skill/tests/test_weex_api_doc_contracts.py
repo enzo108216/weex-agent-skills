@@ -351,7 +351,7 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(payload["mapping_version"], "trader-mcp-capability-v2")
 
         candidate = payload["verified_mcp_candidate"]
-        source_commit = "42478b84761c7d66ddf3ef667c6fc4c249e18a6c"
+        source_commit = "7aa0d17415f1a634db2f3f2e67ccb8fc3290fc33"
         self.assertEqual(
             {
                 key: candidate[key]
@@ -377,8 +377,8 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(
             candidate["distribution_sha256"],
             {
-                "wheel": "a34e2e64aa74315ceb766b0df417c902cc1009301fb28209dd3052ba06e14565",
-                "sdist": "b39f02cdb52e301e93b9fcf0759f9c22184894ad1a09fda9aeb6d28f29385ab4",
+                "wheel": "1046c9e1c71beed25621bb50bf1ffd769de60783f5b171637829a9e797a0e086",
+                "sdist": "802854bb210fe029ebd273640a4b08a818ac64ab036fd5ee2d290205c56266ac",
             },
         )
         for digest in candidate["distribution_sha256"].values():

@@ -12,11 +12,11 @@
     "package_version": "0.1.0",
     "tool_contract_version": "2",
     "manifest_version": 2,
-    "source_commit": "42478b84761c7d66ddf3ef667c6fc4c249e18a6c",
+    "source_commit": "7aa0d17415f1a634db2f3f2e67ccb8fc3290fc33",
     "publication_status": "unpublished",
     "distribution_sha256": {
-      "wheel": "a34e2e64aa74315ceb766b0df417c902cc1009301fb28209dd3052ba06e14565",
-      "sdist": "b39f02cdb52e301e93b9fcf0759f9c22184894ad1a09fda9aeb6d28f29385ab4"
+      "wheel": "1046c9e1c71beed25621bb50bf1ffd769de60783f5b171637829a9e797a0e086",
+      "sdist": "802854bb210fe029ebd273640a4b08a818ac64ab036fd5ee2d290205c56266ac"
     },
     "installed_files_sha256": {
       "weex_mcp-0.1.0.dist-info/METADATA": "989978e969d174c4d0ede391a649c1089abd636949763af423d6091e0495fb34",
@@ -63,7 +63,7 @@
       "weex_mcp/tools/market.py": "ce8b5eb7c1c7f0f091a4232258a75281dcd1fcaa258c3b8591cfa302973c6f1c",
       "weex_mcp/tools/partner.py": "6896f56f33a27bbe803ce42895a44d785ec6aced5ac5b75e63781ef31b9b358e",
       "weex_mcp/tools/trade.py": "ffc738d1a122067da902a5a3bd1939923fba71a22deb477d008c218a94b4f798",
-      "weex_mcp/tools/wallet.py": "0fbc511099e4d870e741e8c27e8ed5a6856214a0aed600d9fa7c53e8eff9d014",
+      "weex_mcp/tools/wallet.py": "a86217e68a9b16aacd1389339387a87be9d0eab4239dd583eeeb759e7f35f5fe",
       "weex_mcp/trade_execution.py": "4296f8dc3e043389537c4b0fa903ff716333f76cb0c1a3ed29b29deacf372f56"
     },
     "versions": {
