@@ -1414,6 +1414,67 @@ class TradeGuardTests(unittest.TestCase):
         aggregator.assert_not_called()
         preview.assert_not_called()
 
+    def test_preview_order_preserves_structured_limit_argument_error(self) -> None:
+        argv = ["preview-order", "--profile", "fixture", "--market", "spot", "--order-json", "{}"]
+        client = mock.Mock()
+        client.preview_trade_endpoint.return_value = {
+            "ok": False, "error": {"code": "invalid_arguments", "message": "Limit order requires time_in_force."},
+        }
+        stream = io.StringIO()
+        with (
+            mock.patch.object(trade_guard, "_ensure_no_unresolved_mcp_trade"),
+            mock.patch.object(trade_guard, "_manual_preview_profile_id", return_value="profile-id"),
+            mock.patch.object(trade_guard, "TradeDataAggregator") as factory,
+            mock.patch.object(trade_guard.analysis, "analyze_order_risk", return_value={}),
+            mock.patch.object(trade_guard, "_prepare_order_trade_request", return_value=(None, client, object(), {})),
+            mock.patch.object(sys, "stdout", stream),
+        ):
+            factory.return_value.collect_order_risk_payload.return_value = {}
+            self.assertEqual(trade_guard.main(argv), 1)
+        self.assertEqual(json.loads(stream.getvalue()), {
+            "ok": False, "code": "invalid_arguments", "error": "invalid_arguments: Limit order requires time_in_force.",
+        })
+
+    def test_preview_order_reports_manual_slot_conflict_before_risk_reads(self) -> None:
+        argv = ["preview-order", "--profile", "fixture", "--market", "futures", "--order-json", "{}"]
+        stream = io.StringIO()
+        with (
+            mock.patch.object(trade_guard, "ensure_manual_intent_slot_available",
+                              side_effect=intent_state.IntentStateError("intent_conflict", "slot occupied")),
+            mock.patch.object(trade_guard, "TradeDataAggregator") as aggregator,
+            mock.patch.object(sys, "stdout", stream),
+        ):
+            self.assertEqual(trade_guard.main(argv), 1)
+        aggregator.assert_not_called()
+        result = json.loads(stream.getvalue())
+        self.assertIs(result["ok"], False)
+        self.assertEqual(result.get("code"), "intent_conflict")
+
+    def test_monitor_preview_only_preserves_proven_not_sent_slot_conflict(self) -> None:
+        for trade_status, write_attempted, expected in (
+            ("NOT_SENT", False, intent_state.IntentStateError),
+            ("REVIEW_REQUIRED", True, trade_guard.AggregationInputError),
+        ):
+            with self.subTest(trade_status=trade_status):
+                client = mock.Mock()
+                client.preview_trade_endpoint.return_value = {
+                    "ok": False, "error": {"code": "intent_conflict", "message": "slot message"},
+                    "trade_status": trade_status,
+                    "outcome": {"class": "invocation_rejected", "write_attempted": write_attempted},
+                }
+                with (
+                    mock.patch.object(trade_guard, "_prepare_order_trade_request",
+                                      return_value=(None, client, object(), {})),
+                    self.assertRaises((intent_state.IntentStateError, trade_guard.AggregationInputError)) as caught,
+                ):
+                    trade_guard._preview_manual_order_trade(
+                        market="futures", profile_name="fixture", trading_mode="live",
+                        raw_order={}, risk_payload={},
+                    )
+                self.assertIsInstance(caught.exception, expected)
+                if trade_status == "NOT_SENT":
+                    self.assertEqual(caught.exception.code, "intent_conflict")
+
     def test_monitor_preview_requires_bound_future_cutoff_before_risk_reads(self) -> None:
         receipt = "sha256:" + "a" * 64
         for profile_binding, cutoff in ((receipt, None), (None, 1100), (receipt, 1000)):

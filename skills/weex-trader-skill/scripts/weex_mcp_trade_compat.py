@@ -25,6 +25,7 @@ from weex_mcp_gateway import (
 from weex_mcp_read_compat import (
     EXPECTED_MAPPING_VERSION,
     LocalMcpReadSettings,
+    McpReadCompatibilityError,
     _http_status,
     _load_default_mapping,
     _request_description_contract_error,
@@ -143,15 +144,20 @@ def resolve_local_mcp_trade_settings(
     trading_mode: str = "live",
     environ: Mapping[str, str] | None = None,
 ) -> LocalMcpTradeSettings:
-    resolved = resolve_local_mcp_read_settings(
-        profile=profile,
-        explicit_spot_base_url=explicit_spot_base_url,
-        explicit_futures_base_url=explicit_futures_base_url,
-        explicit_timeout=explicit_timeout,
-        active_product=active_product,
-        trading_mode=trading_mode,
-        environ=environ,
-    )
+    try:
+        resolved = resolve_local_mcp_read_settings(
+            profile=profile,
+            explicit_spot_base_url=explicit_spot_base_url,
+            explicit_futures_base_url=explicit_futures_base_url,
+            explicit_timeout=explicit_timeout,
+            active_product=active_product,
+            trading_mode=trading_mode,
+            environ=environ,
+        )
+    except McpReadCompatibilityError as exc:
+        if exc.code != "demo_profile_origin_required":
+            raise
+        raise McpTradeCompatibilityError(exc.code, exc.message) from exc
     if resolved.profile_id is None:
         raise McpTradeCompatibilityError(
             "profile_required",

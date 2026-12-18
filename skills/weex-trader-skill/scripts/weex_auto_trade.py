@@ -105,6 +105,22 @@ COMMAND_SCHEMAS: dict[str, tuple[set[str], set[str]]] = {
 }
 
 
+_AUTHORIZATION_REFUSALS = frozenset({
+    "AUTHORIZATION_NOT_ACTIVE",
+    "SCOPE_MISMATCH",
+    "SINGLE_LIMIT_EXCEEDED",
+    "TOTAL_LIMIT_EXCEEDED",
+})
+_AUTHORIZATION_HINT = (
+    "如需取消二次确认功能，可申请自动交易授权。授权后，在指定交易类型、交易对、"
+    "单笔金额和有效期范围内，下单无需逐笔确认。发送“申请自动交易授权”即可开始配置。"
+)
+
+
+class _ManualPreviewSlotOccupied(Exception):
+    pass
+
+
 class FacadeError(ValueError):
     def __init__(self, code: str, message: str, next_action: str) -> None:
         super().__init__(message)
@@ -602,38 +618,35 @@ class AutoTradeFacade:
                 blocking_reasons=list(result.get("blocking_reasons") or []),
                 advisory_alerts=list(result.get("advisory_alerts") or []),
             )
-            builder = self.manual_intent_builder or _build_manual_fallback_intent
-            fallback = builder(
-                profile_name=profile.name,
-                strategy_id=strategy_id,
-                authorization_id=authorization_id,
-                idempotency_key=idempotency_key,
-                operation_key=operation_key,
-                orders=orders,
-                guard_result=result,
-            )
+            fallback = None
+            if error_code in _AUTHORIZATION_REFUSALS:
+                # A rejected automatic order is not a user's request to occupy the manual slot.
+                result = {**result, "authorization_hint": _AUTHORIZATION_HINT}
+            else:
+                builder = self.manual_intent_builder or _build_manual_fallback_intent
+                try:
+                    fallback = builder(
+                        profile_name=profile.name,
+                        strategy_id=strategy_id,
+                        authorization_id=authorization_id,
+                        idempotency_key=idempotency_key,
+                        operation_key=operation_key,
+                        orders=orders,
+                        guard_result=result,
+                    )
+                except _ManualPreviewSlotOccupied:
+                    result = {
+                        **result,
+                        "manual_preview_deferred": {"code": "intent_conflict", "message": "The manual preview slot is occupied."},
+                        "next_action": "INSPECT_PENDING_CONFIRMATION_THEN_PREVIEW_MANUALLY",
+                    }
             if fallback is not None:
                 intent = fallback["intent"]
                 writer = self.manual_intent_writer or _save_manual_fallback_intent
                 writer(intent)
-                authorization_hint = (
-                    "如需取消二次确认功能，可申请自动交易授权。授权后，在指定交易类型、交易对、"
-                    "单笔金额和有效期范围内，下单无需逐笔确认。发送“申请自动交易授权”即可开始配置。"
-                )
-                is_authorization_miss = error_code in {
-                    "AUTHORIZATION_NOT_ACTIVE",
-                    "SCOPE_MISMATCH",
-                    "SINGLE_LIMIT_EXCEEDED",
-                    "TOTAL_LIMIT_EXCEEDED",
-                }
-                notice = (
-                    "本次订单超过自动交易授权范围，尚未下单。"
-                    if is_authorization_miss
-                    else "本次订单未进入自动交易执行，尚未下单。"
-                )
                 preview_fields = _manual_mutation_preview_fields(intent, language="zh")
                 order_preview = fallback["order_preview"]
-                confirmation_lines = [notice, ""]
+                confirmation_lines = ["本次订单未进入自动交易执行，尚未下单。", ""]
                 if intent["tool_name"] == "trade_place_batch_orders":
                     bound_orders = preview_fields["mutation_preview"]["summary"].get("orders")
                     if not bound_orders:
@@ -658,8 +671,6 @@ class AutoTradeFacade:
                 if scope_notice:
                     confirmation_lines.append(scope_notice)
                 confirmation_lines.extend(["", "确认后回复：确认，我直接下单。"])
-                if is_authorization_miss:
-                    confirmation_lines.extend(["", authorization_hint])
                 result = {
                     **result,
                     **preview_fields,
@@ -675,8 +686,6 @@ class AutoTradeFacade:
                         else "CONFIRM_ORDER_MANUALLY"
                     ),
                 }
-                if is_authorization_miss:
-                    result["authorization_hint"] = authorization_hint
         return _public_auto_result(
             result,
             profile_name=profile.name,
@@ -1031,6 +1040,16 @@ def _build_manual_fallback_intent(
         return None
     if any(_validate_official_order_semantics(operation, order) for order in orders):
         return None
+    try:
+        ensure_manual_intent_slot_available(now_ms=int(time.time() * 1000))
+    except IntentStateError as exc:
+        if exc.code == "intent_conflict":
+            raise _ManualPreviewSlotOccupied() from exc
+        raise FacadeError(
+            "STATE_CONFLICT",
+            "manual fallback state could not be checked before preview",
+            "DISABLE_AUTO_TRADE_AND_INSPECT_STATE",
+        ) from exc
     display_preview = {
         "operation_key": operation_key,
         "market": str(operation["module"]).lower(),
@@ -1065,6 +1084,17 @@ def _build_manual_fallback_intent(
     except (Exception, SystemExit) as exc:
         fail_if_preview_may_have_persisted(exc)
         return None
+    preview_error = preview_result.get("error")
+    outcome = preview_result.get("outcome")
+    if (
+        preview_result.get("ok") is False
+        and isinstance(preview_error, dict) and preview_error.get("code") == "intent_conflict"
+        and preview_result.get("trade_status") == "NOT_SENT"
+        and preview_result.get("review_required") is False
+        and isinstance(outcome, dict) and outcome.get("class") == "invocation_rejected"
+        and outcome.get("write_attempted") is False and outcome.get("grant_disposition") == "unchanged"
+    ):
+        raise _ManualPreviewSlotOccupied()
     preview_reference = preview_result.get("preview")
     if (
         preview_result.get("ok") is not True

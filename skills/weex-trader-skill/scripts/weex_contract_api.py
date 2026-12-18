@@ -1047,13 +1047,24 @@ def main() -> int:
 
     trading_mode = normalize_trading_mode(getattr(args, "trading_mode", DEFAULT_TRADING_MODE))
     if trading_mode == "demo":
-        saved_route = resolve_local_mcp_read_settings(
-            profile=profile, active_product="contract", trading_mode=trading_mode, explicit_timeout=args.timeout,
-        ).futures_base_url
-        base_url = saved_route if not args.base_url else resolve_local_mcp_read_settings(
-            profile=profile, active_product="contract", trading_mode=trading_mode,
-            explicit_futures_base_url=args.base_url, explicit_timeout=args.timeout,
-        ).futures_base_url
+        try:
+            saved_route = resolve_local_mcp_read_settings(
+                profile=profile, active_product="contract", trading_mode=trading_mode,
+                explicit_timeout=args.timeout, signed_demo=requires_auth,
+            ).futures_base_url
+            base_url = saved_route if not args.base_url else resolve_local_mcp_read_settings(
+                profile=profile, active_product="contract", trading_mode=trading_mode,
+                explicit_futures_base_url=args.base_url, explicit_timeout=args.timeout, signed_demo=requires_auth,
+            ).futures_base_url
+        except McpReadCompatibilityError as exc:
+            endpoint = ENDPOINTS[args.endpoint if args.command == "call" else "sim.transaction.place_order"]
+            payload = {
+                "endpoint": endpoint.key, "method": endpoint.method, "status": None, "ok": False,
+                "result": {"code": exc.code, "message": exc.message},
+            }
+            add_environment_context(payload, environment_for_mode(trading_mode))
+            output_json(payload, args.pretty)
+            return 1
     else:
         env_base_url = os.getenv("WEEX_CONTRACT_API_BASE") or os.getenv("WEEX_API_BASE")
         saved_route = (profile.contract_base_url if profile else "") or env_base_url or DEFAULT_BASE_URL
@@ -1095,6 +1106,7 @@ def main() -> int:
             explicit_timeout=args.timeout,
             active_product="contract",
             trading_mode=trading_mode,
+            signed_demo=requires_auth,
         ),
         mcp_trade_settings_factory=lambda: resolve_local_mcp_trade_settings(
             profile=profile,

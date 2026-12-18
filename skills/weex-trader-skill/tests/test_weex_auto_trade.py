@@ -3248,7 +3248,7 @@ class AutoTradeFacadeProductionBoundaryTests(unittest.TestCase):
             state, credential_fingerprint_provider=lambda _profile: self._credential_fingerprint, **kwargs,
         )
 
-    def _authorized_fixture(self, root: Path):
+    def _authorized_fixture(self, root: Path, *, scope=None):
         state_module = load_state_module()
         cli_module = load_cli_module()
         state = state_module.AutoTradeState(root / "state" / "state.sqlite3")
@@ -3261,7 +3261,7 @@ class AutoTradeFacadeProductionBoundaryTests(unittest.TestCase):
         )
         request = state.ensure_authorization(
             strategy_id=strategy["strategy_id"],
-            scope=complete_scope(),
+            scope=complete_scope() if scope is None else scope,
             credential_fingerprint=self._credential_fingerprint,
         )
         authorization = state.grant_authorization(
@@ -3272,6 +3272,93 @@ class AutoTradeFacadeProductionBoundaryTests(unittest.TestCase):
             credential_fingerprint=self._credential_fingerprint,
         )
         return state, cli_module, profile, strategy, authorization
+
+    def test_submit_auto_cli_handles_full_position_tp_sl_without_matching_fixed_quantity_history(self) -> None:
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from weex_trade_guard import _request_fingerprint
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            state, cli_module, profile, strategy, authorization = self._authorized_fixture(
+                Path(tempdir), scope=complete_scope(trade_types=["FUTURES"]),
+            )
+            runtime = SimpleNamespace(
+                risk_payload_provider=Mock(), risk_evaluator=Mock(), facts_provider=Mock(), submitter=Mock(),
+            )
+            runtime_factory = Mock(return_value=runtime)
+            build_preview = Mock(return_value=None)
+            resolve_profile = lambda _name: profile
+            facade = self._facade(
+                cli_module, state, profile_resolver=resolve_profile,
+                auto_trade_runtime_factory=runtime_factory, manual_intent_builder=build_preview,
+            )
+            operation = "transaction.place_tp_sl_order"
+            full_position = {
+                "symbol": "BTCUSDT", "positionSide": "LONG", "planType": "TAKE_PROFIT",
+                "triggerPrice": "70000", "executePrice": "0",
+            }
+            request = {
+                "profile": profile.name, "strategy_id": strategy["strategy_id"],
+                "authorization_id": authorization["authorization_id"], "operation_key": operation,
+            }
+
+            def submit(idempotency_key, order):
+                stdout = StringIO()
+                payload = {**request, "idempotency_key": idempotency_key, "orders": [order]}
+                with redirect_stdout(stdout), patch("sys.stdin", StringIO(json.dumps(payload))):
+                    code = cli_module.main(["submit-auto", "--input", "-", "--confirm-live"])
+                return code, json.loads(stdout.getvalue())
+
+            with (
+                patch.object(cli_module, "_load_profile_resolver", return_value=resolve_profile),
+                patch.object(cli_module, "state_db_path", return_value=state.db_path),
+                patch.object(cli_module, "AutoTradeFacade", return_value=facade),
+                patch.dict(os.environ, {"WEEX_AUTO_TRADE_NOTIFICATION_MODE": "disabled"}),
+            ):
+                for label, fields in (("omitted", {}), ("zero", {"quantity": "0"})):
+                    with self.subTest(label=label):
+                        code, result = submit(f"full-{label}", {**full_position, **fields})
+                        self.assertEqual(code, 0, result)
+                        self.assertEqual(result["status"], "MANUAL_CONFIRMATION_REQUIRED")
+                        self.assertEqual(result["error"]["code"], "FULL_POSITION_REQUIRES_MANUAL_CONFIRMATION")
+                with closing(sqlite3.connect(state.db_path)) as connection:
+                    self.assertEqual(connection.execute("SELECT COUNT(*) FROM authorization_usage").fetchone()[0], 0)
+
+                fixed = {**full_position, "quantity": "0.01"}
+                saved = state.prepare_submission_group(
+                    strategy_id=strategy["strategy_id"], authorization_id=authorization["authorization_id"],
+                    idempotency_key="fixed-position", request_fingerprint=_request_fingerprint(operation, [fixed]),
+                    legs=[{
+                        "leg_id": "leg-0", "leg_index": 0, "leg_type": "TAKE_PROFIT", "module": "FUTURES",
+                        "symbol": "BTCUSDT", "estimated_amount_u": "10", "valuation_source": "TEST",
+                        "side": "SELL", "order_type": "TAKE_PROFIT", "quantity": "0.01", "price": None,
+                    }],
+                )
+                usage_id = saved["legs"][0]["usage_id"]
+                state.settle_usage(usage_id=usage_id, outcome="REVIEW_REQUIRED")
+                for legacy in (False, True):
+                    with self.subTest(legacy=legacy):
+                        if legacy:
+                            with closing(sqlite3.connect(state.db_path)) as connection:
+                                connection.execute(
+                                    "UPDATE authorization_usage SET request_fingerprint = NULL WHERE usage_id = ?",
+                                    (usage_id,),
+                                )
+                                connection.commit()
+                        code, replayed = submit("fixed-position", fixed)
+                        self.assertEqual(code, 0, replayed)
+                        self.assertEqual(replayed["next_action"], "INSPECT_EXISTING_USAGE")
+                        self.assertEqual(replayed["legs"][0]["client_order_id"], saved["legs"][0]["client_order_id"])
+                        code, conflict = submit("fixed-position", full_position)
+                        self.assertEqual(code, 2)
+                        self.assertEqual(conflict["error"]["code"], "IDEMPOTENCY_CONFLICT")
+                self.assertEqual(state.get_usage(usage_id=usage_id)["reserved_amount_u"], "10")
+            self.assertEqual(runtime_factory.call_count, 2)
+            self.assertEqual(build_preview.call_count, 2)
+            runtime.risk_payload_provider.assert_not_called()
+            runtime.facts_provider.assert_not_called()
+            runtime.submitter.assert_not_called()
 
     def test_matching_auto_replay_stays_read_only_when_current_credentials_are_unavailable(self) -> None:
         from weex_trade_guard import _request_fingerprint
@@ -3558,6 +3645,95 @@ class AutoTradeFacadeProductionBoundaryTests(unittest.TestCase):
             self.assertEqual(worker_call["not_before"].microsecond, 0)
             self.assertEqual(worker_call["not_before"].tzinfo, UTC)
 
+    def test_auto_authorization_refusal_does_not_create_an_automatic_manual_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            state, cli_module, profile, strategy, authorization = self._authorized_fixture(Path(tempdir))
+            builder = Mock(return_value=None)
+            writer = Mock()
+            runtime = SimpleNamespace(
+                risk_payload_provider=Mock(), risk_evaluator=Mock(), facts_provider=Mock(), submitter=Mock(),
+            )
+            facade = self._facade(
+                cli_module, state, profile_resolver=lambda _name: profile,
+                auto_trade_runtime_factory=lambda _profile: runtime,
+                manual_intent_builder=builder, manual_intent_writer=writer,
+            )
+            for code in ("AUTHORIZATION_NOT_ACTIVE", "SCOPE_MISMATCH", "SINGLE_LIMIT_EXCEEDED", "TOTAL_LIMIT_EXCEEDED"):
+                with self.subTest(code=code):
+                    guard = {
+                        "ok": False, "status": "MANUAL_CONFIRMATION_REQUIRED", "error": {"code": code},
+                        "next_action": "PREVIEW_AND_CONFIRM_ORDER_MANUALLY",
+                    }
+                    with patch.object(cli_module, "submit_authorized_order", return_value=guard):
+                        result = facade.execute("submit-auto", {
+                            "profile": profile.name, "strategy_id": strategy["strategy_id"],
+                            "authorization_id": authorization["authorization_id"], "idempotency_key": code,
+                            "operation_key": "spot.order.place_order",
+                            "orders": [{"symbol": "BTCUSDT", "side": "BUY", "type": "MARKET", "quantity": "1"}],
+                        }, confirm_live=True)
+                    self.assertEqual(result["error"]["code"], code)
+                    self.assertEqual(result["next_action"], "PREVIEW_AND_CONFIRM_ORDER_MANUALLY")
+                    self.assertNotIn("intent_id", result)
+                    self.assertNotIn("user_confirmation", result)
+            builder.assert_not_called()
+            writer.assert_not_called()
+
+    def test_auto_fallback_preserves_original_refusal_on_proven_slot_conflict(self) -> None:
+        import weex_auto_trade_runtime as runtime_module
+        import weex_order_intent_state as intent_state
+
+        for occupied_before_preparation in (True, False):
+            with self.subTest(occupied_before_preparation=occupied_before_preparation):
+                with tempfile.TemporaryDirectory() as tempdir:
+                    state, cli_module, profile, strategy, authorization = self._authorized_fixture(Path(tempdir))
+                    client = Mock()
+                    client.preview_trade_endpoint.return_value = {
+                        "ok": False, "error": {"code": "intent_conflict"}, "trade_status": "NOT_SENT",
+                        "review_required": False,
+                        "outcome": {"class": "invocation_rejected", "write_attempted": False,
+                                    "grant_disposition": "unchanged"},
+                    }
+                    boundary = Mock()
+                    boundary._client.return_value = (
+                        SimpleNamespace(ENDPOINTS={"spot.order.place_order": object()}), client,
+                    )
+                    guard = {"ok": False, "status": "MANUAL_CONFIRMATION_REQUIRED",
+                             "error": {"code": "HARD_CHECK_FAILED"},
+                             "next_action": "PREVIEW_AND_CONFIRM_ORDER_MANUALLY"}
+                    runtime = SimpleNamespace(
+                        risk_payload_provider=Mock(), risk_evaluator=Mock(), facts_provider=Mock(), submitter=Mock(),
+                    )
+                    facade = self._facade(
+                        cli_module, state, profile_resolver=lambda _name: profile,
+                        auto_trade_runtime_factory=lambda _profile: runtime,
+                    )
+                    conflict = intent_state.IntentStateError("intent_conflict", "occupied")
+                    with (
+                        patch.object(cli_module, "submit_authorized_order", return_value=guard),
+                        patch.object(runtime_module, "OfficialApiBoundary", return_value=boundary) as open_boundary,
+                        patch.object(intent_state, "ensure_manual_intent_slot_available",
+                                     side_effect=conflict if occupied_before_preparation else None),
+                        patch.object(intent_state, "load_manual_intent", return_value={"intent_id": "prior-preview"}),
+                    ):
+                        try:
+                            result = facade.execute("submit-auto", {
+                                "profile": profile.name, "strategy_id": strategy["strategy_id"],
+                                "authorization_id": authorization["authorization_id"], "idempotency_key": "slot-test",
+                                "operation_key": "spot.order.place_order",
+                                "orders": [{"symbol": "BTCUSDT", "side": "BUY", "type": "MARKET", "quantity": "1"}],
+                            }, confirm_live=True)
+                        except cli_module.FacadeError as exc:
+                            self.fail(f"The original order refusal was overwritten by {exc.code}")
+                    self.assertEqual(result["error"]["code"], "HARD_CHECK_FAILED")
+                    self.assertEqual(result.get("manual_preview_deferred", {}).get("code"), "intent_conflict")
+                    self.assertEqual(result["next_action"], "INSPECT_PENDING_CONFIRMATION_THEN_PREVIEW_MANUALLY")
+                    self.assertNotIn("intent_id", result)
+                    if occupied_before_preparation:
+                        open_boundary.assert_not_called()
+                        client.preview_trade_endpoint.assert_not_called()
+                    else:
+                        client.preview_trade_endpoint.assert_called_once()
+
     def test_submit_auto_manual_fallback_creates_bound_pending_intent(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             state, cli_module, profile, strategy, authorization = self._authorized_fixture(
@@ -3613,11 +3789,11 @@ class AutoTradeFacadeProductionBoundaryTests(unittest.TestCase):
             guard_result = {
                 "ok": False,
                 "status": "MANUAL_CONFIRMATION_REQUIRED",
-                "error": {"code": "SINGLE_LIMIT_EXCEEDED"},
+                "error": {"code": "HARD_CHECK_FAILED"},
                 "advisory_alerts": [],
                 "blocking_reasons": [
                     {
-                        "code": "SINGLE_LIMIT_EXCEEDED",
+                        "code": "HARD_CHECK_FAILED",
                         "message": "authorization, scope, or quota check failed",
                     }
                 ],
@@ -3646,17 +3822,17 @@ class AutoTradeFacadeProductionBoundaryTests(unittest.TestCase):
             self.assertNotIn("dynamic_scope_notice", result)
             manual_builder.assert_called_once()
             self.assertEqual(result["user_confirmation"]["reply_text"], "确认")
-            self.assertIn("本次订单超过自动交易授权范围，尚未下单", result["user_confirmation"]["reply_instruction"])
+            self.assertIn("本次订单未进入自动交易执行，尚未下单", result["user_confirmation"]["reply_instruction"])
             self.assertIn("确认后回复：确认", result["user_confirmation"]["reply_instruction"])
             self.assertIn("mutation_preview", result["user_confirmation"]["reply_instruction"])
-            self.assertIn("申请自动交易授权", result["authorization_hint"])
+            self.assertNotIn("authorization_hint", result)
             fallback_event = next(
                 event
                 for event in state.list_events(strategy_id=strategy["strategy_id"])
                 if event["event_type"] == "AUTO_TRADE_MANUAL_FALLBACK"
             )
             self.assertEqual(fallback_event["severity"], "EXCEPTION")
-            self.assertEqual(fallback_event["payload"]["error_code"], "SINGLE_LIMIT_EXCEEDED")
+            self.assertEqual(fallback_event["payload"]["error_code"], "HARD_CHECK_FAILED")
 
     def test_manual_fallback_routes_all_six_allowlisted_operations_to_confirm_commands(self) -> None:
         tool_by_operation = {
@@ -3722,7 +3898,7 @@ class AutoTradeFacadeProductionBoundaryTests(unittest.TestCase):
                     guard_result = {
                         "ok": False,
                         "status": "MANUAL_CONFIRMATION_REQUIRED",
-                        "error": {"code": "SCOPE_MISMATCH"},
+                        "error": {"code": "HARD_CHECK_FAILED"},
                         "advisory_alerts": [],
                         "blocking_reasons": [],
                     }
@@ -3980,7 +4156,9 @@ class AutoTradeFacadeProductionBoundaryTests(unittest.TestCase):
         client = Mock()
         client.preview_trade_endpoint.return_value = {
             "ok": False,
-            "error": {"code": "compat_response_invalid"},
+            "error": {"code": "intent_conflict"},
+            "trade_status": "NOT_SENT",
+            "outcome": {"class": "invocation_rejected", "write_attempted": False, "grant_disposition": "unchanged"},
         }
         boundary = Mock()
         boundary._client.return_value = (
@@ -4010,10 +4188,10 @@ class AutoTradeFacadeProductionBoundaryTests(unittest.TestCase):
             patch.object(
                 intent_state,
                 "ensure_manual_intent_slot_available",
-                side_effect=intent_state.IntentStateError(
+                side_effect=[None, intent_state.IntentStateError(
                     "intent_conflict",
                     "blocking intent",
-                ),
+                )],
             ),
             patch.object(intent_state, "load_manual_intent", return_value=durable),
         ):
@@ -4121,10 +4299,10 @@ class AutoTradeFacadeProductionBoundaryTests(unittest.TestCase):
             patch.object(
                 intent_state,
                 "ensure_manual_intent_slot_available",
-                side_effect=intent_state.IntentStateError(
+                side_effect=[None, intent_state.IntentStateError(
                     "intent_conflict",
                     "blocking legacy review",
-                ),
+                )],
             ),
             patch.object(
                 intent_state,
@@ -5246,27 +5424,36 @@ class AutoTradeOfficialRuntimeTests(unittest.TestCase):
                 })["symbol"]
                 self.assertEqual((facts["makerFeeRate"], facts["takerFeeRate"]), expected)
 
-    def test_futures_valuation_facts_bound_public_and_account_api_rates(self) -> None:
+    def test_futures_valuation_uses_current_signed_fee_pair_or_keeps_conservative_fallback(self) -> None:
         import weex_auto_trade_runtime as runtime_module
 
+        amount = load_amount_module()
         symbol = {
             "symbol": "BTCUSDT", "status": "TRADING", "quoteAsset": "USDT",
             "marginAsset": "USDT", "contractVal": "1",
-            "makerFeeRate": "0.001", "takerFeeRate": "0.002",
+            "makerFeeRate": "0.01", "takerFeeRate": "0.02",
         }
-        commission = {"makerCommissionRate": "0.0015", "takerCommissionRate": "0.0025"}
-        for market_api, account_api, expected in (
-            ({}, {}, ("0.0015", "0.0025")),
+        commission = {"symbol": "BTCUSDT", "makerCommissionRate": "0.0001", "takerCommissionRate": "0.0001"}
+        order = {
+            "symbol": "BTCUSDT", "side": "BUY", "type": "LIMIT", "quantity": "1", "price": "90",
+            "marginType": "CROSSED",
+        }
+        for market_api, account_api, expected_rates, expected_amount in (
             (
-                {"apiMakerFeeRate": "0.004", "apiTakerFeeRate": "0.003"},
-                {"apiMakerCommissionRate": "0.002", "apiTakerCommissionRate": "0.005"},
-                ("0.004", "0.005"),
+                {},
+                {"apiMakerCommissionRate": "0.0001", "apiTakerCommissionRate": "0.0001"},
+                ("0.0001", "0.0001"), "4.509",
             ),
             (
-                {"apiMakerFeeRate": "0.002", "apiTakerFeeRate": "0.005"},
-                {"apiMakerCommissionRate": "0.004", "apiTakerCommissionRate": "0.003"},
-                ("0.004", "0.005"),
+                {"apiMakerFeeRate": "0.03", "apiTakerFeeRate": "0.04"},
+                {"apiMakerCommissionRate": "0.0002", "apiTakerCommissionRate": "0.0001"},
+                ("0.0002", "0.0001"), "4.518",
             ),
+            ({}, {"apiMakerCommissionRate": 0, "apiTakerCommissionRate": "0"}, ("0", "0"), "4.5"),
+            ({}, {"apiTakerCommissionRate": "0.0001"}, ("0.01", "0.02"), "6.3"),
+            ({}, {"apiMakerCommissionRate": "NaN", "apiTakerCommissionRate": "0.0001"}, ("0.01", "0.02"), "6.3"),
+            ({}, {"apiMakerCommissionRate": "-0.0001", "apiTakerCommissionRate": "0.0001"}, ("0.01", "0.02"), "6.3"),
+            ({"apiMakerFeeRate": "0.04"}, {}, ("0.04", "0.02"), "8.1"),
         ):
             with self.subTest(market_api=market_api, account_api=account_api):
                 runtime = runtime_module.OfficialAutoTradeRuntime(
@@ -5274,17 +5461,20 @@ class AutoTradeOfficialRuntimeTests(unittest.TestCase):
                     api=self.FakeApi({
                         ("FUTURES", "market.get_contract_info"): {"symbols": [{**symbol, **market_api}]},
                         ("FUTURES", "account.get_symbol_config"): {
-                            "symbol": "BTCUSDT", "marginType": "CROSSED", "crossLeverage": "10",
+                            "symbol": "BTCUSDT", "marginType": "CROSSED", "crossLeverage": "20",
                         },
                         ("FUTURES", "account.get_commission_rate"): {**commission, **account_api},
                     }),
                     risk_aggregator=Mock(),
                 )
-                facts = runtime.facts_provider({
-                    "module": "FUTURES",
-                    "order": {"symbol": "BTCUSDT", "side": "BUY", "type": "LIMIT", "quantity": "1", "price": "10"},
-                })["symbol"]
-                self.assertEqual((facts["makerFeeRate"], facts["takerFeeRate"]), expected)
+                facts = runtime.facts_provider({"module": "FUTURES", "order": order})
+                self.assertEqual(
+                    (facts["symbol"]["makerFeeRate"], facts["symbol"]["takerFeeRate"]), expected_rates,
+                )
+                estimate = amount.estimate_order_amount(
+                    market="FUTURES", order=order, facts=facts, now_ms=facts["timestamp_ms"],
+                )
+                self.assertEqual(estimate["estimated_amount_u"], expected_amount)
 
     def test_runtime_classifies_spot_tp_sl_capability_gap_as_advisory_context(self) -> None:
         import weex_auto_trade_runtime as runtime_module
@@ -6210,6 +6400,73 @@ class AutoTradeGuardIntegrationTests(unittest.TestCase):
             self.assertEqual(result["error"]["code"], "STATE_CONFLICT")
             gateway.call_typed_tool.assert_not_called()
 
+    def test_spot_scope_rejection_precedes_minimum_quantity_rule(self) -> None:
+        import weex_trade_guard as trade_guard
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            state, strategy, authorization, now = self._authorized_state(
+                load_state_module(), Path(tempdir)
+            )
+            for symbol, code, expected_reads in (
+                ("ETHUSDT", "SCOPE_MISMATCH", 0),
+                (" btcusdt ", "SPOT_QUANTITY_BELOW_MINIMUM", 1),
+            ):
+                with self.subTest(symbol=symbol):
+                    risk_provider = Mock(return_value={
+                        "partial": False, "degraded_reasons": [], "constraints": [],
+                        "account_snapshot": complete_spot_account_snapshot(),
+                    })
+                    facts_provider = Mock(return_value={
+                        "symbol": {**complete_spot_symbol_facts(), "minTradeAmount": "0.003"},
+                    })
+                    submitter = Mock()
+                    result = trade_guard.submit_authorized_order(
+                        state=state, operation_key="spot.order.place_order",
+                        strategy_id=strategy["strategy_id"],
+                        authorization_id=authorization["authorization_id"],
+                        idempotency_key=f"small-order-{expected_reads}",
+                        orders=[{"symbol": symbol, "side": "BUY", "type": "MARKET", "quantity": "0.002"}],
+                        risk_payload_provider=risk_provider, risk_evaluator=lambda payload: {"alerts": []},
+                        facts_provider=facts_provider, submitter=submitter, confirm_live=True, now=now,
+                    )
+                    self.assertEqual(result["error"]["code"], code)
+                    self.assertEqual(risk_provider.call_count, expected_reads)
+                    self.assertEqual(facts_provider.call_count, expected_reads)
+                    submitter.assert_not_called()
+
+    def test_scope_rejection_checks_every_batch_symbol_and_trading_module(self) -> None:
+        import weex_trade_guard as trade_guard
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            state, strategy, authorization, now = self._authorized_state(
+                load_state_module(), Path(tempdir), trade_types=["FUTURES"]
+            )
+            order = {"symbol": "BTCUSDT", "side": "BUY", "type": "MARKET", "quantity": "0.002"}
+            futures_order = {**order, "positionSide": "LONG"}
+            for operation_key, orders in (
+                ("transaction.place_orders_batch", [futures_order, {**futures_order, "symbol": "ETHUSDT"}]),
+                ("spot.order.place_order", [order]),
+            ):
+                with self.subTest(operation_key=operation_key):
+                    risk_provider = Mock()
+                    facts_provider = Mock()
+                    submitter = Mock()
+                    result = trade_guard.submit_authorized_order(
+                        state=state, operation_key=operation_key,
+                        strategy_id=strategy["strategy_id"],
+                        authorization_id=authorization["authorization_id"],
+                        idempotency_key=f"out-of-scope-{operation_key}", orders=orders,
+                        risk_payload_provider=risk_provider, risk_evaluator=Mock(),
+                        facts_provider=facts_provider, submitter=submitter, confirm_live=True, now=now,
+                    )
+                    self.assertEqual(result["error"]["code"], "SCOPE_MISMATCH")
+                    risk_provider.assert_not_called()
+                    facts_provider.assert_not_called()
+                    submitter.assert_not_called()
+            stored = state.list_authorizations(strategy_id=strategy["strategy_id"], now=now)[0]
+            self.assertEqual(stored["reserved_amount_u"], "0")
+            self.assertEqual(stored["consumed_amount_u"], "0")
+
     def test_spot_quantity_rules_block_before_reservation_or_submit(self) -> None:
         state_module = load_state_module()
         import weex_trade_guard as trade_guard
@@ -6802,6 +7059,21 @@ class AutoTradeGuardIntegrationTests(unittest.TestCase):
                     self.assertEqual(result["status"], "ACCEPTED")
                     submitter.assert_called_once()
 
+    def test_reservation_failures_explain_the_specific_authorization_refusal(self) -> None:
+        import weex_trade_guard as trade_guard
+
+        for code, message in (
+            ("AUTHORIZATION_NOT_ACTIVE", "Automated trading authorization is no longer active. Check whether it expired or was revoked."),
+            ("SCOPE_MISMATCH", "The trading type or symbol is outside the automated trading authorization scope."),
+            ("SINGLE_LIMIT_EXCEEDED", "The order exceeds the authorized per-order limit."),
+            ("TOTAL_LIMIT_EXCEEDED", "The order exceeds the remaining total authorized amount."),
+        ):
+            with self.subTest(code=code):
+                result = trade_guard._auto_reservation_failed(ValueError(code), [])
+                self.assertEqual(result["status"], "MANUAL_CONFIRMATION_REQUIRED")
+                self.assertEqual(result["error"]["code"], code)
+                self.assertEqual(result["blocking_reasons"], [{"code": code, "message": message}])
+
     def test_batch_quota_precheck_is_atomic_before_any_submit(self) -> None:
         state_module = load_state_module()
         import weex_trade_guard as trade_guard
@@ -7007,34 +7279,36 @@ class AutoTradeGuardIntegrationTests(unittest.TestCase):
             facts_provider = Mock()
             submitter = Mock()
 
-            result = trade_guard.submit_authorized_order(
-                state=state,
-                operation_key="transaction.place_tp_sl_order",
-                strategy_id=strategy["strategy_id"],
-                authorization_id=authorization["authorization_id"],
-                idempotency_key="full-position-tp-sl",
-                orders=[
-                    {
-                        "symbol": "BTCUSDT",
-                        "clientAlgoId": "caller-value-must-be-replaced",
-                        "planType": "TAKE_PROFIT",
-                        "triggerPrice": "70000",
-                        "executePrice": "0",
-                        "quantity": "0",
-                        "positionSide": "LONG",
-                    }
-                ],
-                risk_payload_provider=lambda leg: {"partial": False, "degraded_reasons": [], "constraints": []},
-                risk_evaluator=lambda payload: {"alerts": []},
-                facts_provider=facts_provider,
-                submitter=submitter,
-                confirm_live=True,
-                now=now,
-                now_ms=1_700_000_000_000,
-            )
+            for case, quantity_fields in (("omitted", {}), ("explicit-zero", {"quantity": "0"})):
+                with self.subTest(case=case):
+                    result = trade_guard.submit_authorized_order(
+                        state=state,
+                        operation_key="transaction.place_tp_sl_order",
+                        strategy_id=strategy["strategy_id"],
+                        authorization_id=authorization["authorization_id"],
+                        idempotency_key=f"full-position-tp-sl-{case}",
+                        orders=[
+                            {
+                                "symbol": "BTCUSDT",
+                                "clientAlgoId": "caller-value-must-be-replaced",
+                                "planType": "TAKE_PROFIT",
+                                "triggerPrice": "70000",
+                                "executePrice": "0",
+                                **quantity_fields,
+                                "positionSide": "LONG",
+                            }
+                        ],
+                        risk_payload_provider=lambda leg: {"partial": False, "degraded_reasons": [], "constraints": []},
+                        risk_evaluator=lambda payload: {"alerts": []},
+                        facts_provider=facts_provider,
+                        submitter=submitter,
+                        confirm_live=True,
+                        now=now,
+                        now_ms=1_700_000_000_000,
+                    )
 
-            self.assertEqual(result["status"], "MANUAL_CONFIRMATION_REQUIRED")
-            self.assertEqual(result["error"]["code"], "FULL_POSITION_REQUIRES_MANUAL_CONFIRMATION")
+                    self.assertEqual(result["status"], "MANUAL_CONFIRMATION_REQUIRED")
+                    self.assertEqual(result["error"]["code"], "FULL_POSITION_REQUIRES_MANUAL_CONFIRMATION")
             facts_provider.assert_not_called()
             submitter.assert_not_called()
             with closing(sqlite3.connect(db_path)) as connection:
@@ -7431,6 +7705,9 @@ class AutoTradeGuardIntegrationTests(unittest.TestCase):
         import weex_auto_trade_state as state_module
 
         class FailingState:
+            def _precheck_submission_scope(self, **kwargs) -> None:
+                pass
+
             def prepare_submission_group(self, **kwargs):
                 raise state_module.StateConflictError("injected state failure")
 
@@ -7775,6 +8052,12 @@ class AutoTradeGuardIntegrationTests(unittest.TestCase):
                     }
                 ],
             )
+            revoked = state.revoke_authorization(
+                strategy_id=strategy["strategy_id"],
+                authorization_id=authorization["authorization_id"],
+                now=now,
+            )
+            self.assertEqual(revoked["status"], "REVOKED")
             replay_risk = Mock(side_effect=RuntimeError("must not refresh"))
             replay_submitter = Mock()
             replay = trade_guard.submit_authorized_order(
@@ -7786,6 +8069,7 @@ class AutoTradeGuardIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(first["status"], "ACCEPTED")
             self.assertEqual(replay["status"], "ACCEPTED")
+            self.assertEqual(replay["legs"][0]["client_order_id"], first["legs"][0]["client_order_id"])
             replay_risk.assert_not_called()
             replay_submitter.assert_not_called()
 

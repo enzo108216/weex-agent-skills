@@ -21,6 +21,7 @@ import weex_trade_risk_review as analysis
 from weex_auto_trade_amount import ValuationUnavailable, estimate_order_amount
 from weex_auto_trade_state import StateConflictError
 from weex_mcp_gateway import local_account_binding_digest
+from weex_mcp_read_compat import McpReadCompatibilityError
 from weex_url_policy import FUTURES_DEMO_API_ORIGINS
 from weex_mcp_trade_compat import (
     McpTradeCompatibilityError,
@@ -272,8 +273,10 @@ def _normalized_decimal_text(value: Any) -> str:
 
 def _legacy_replay_legs(
     operation: dict[str, Any], orders: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
     """Rebuild the caller-determinable fields retained before request digests existed."""
+    if operation["kind"] == "TP_SL" and _is_full_position_tp_sl(orders[0]):
+        return None  # A full-position request cannot match a fixed-quantity legacy record.
     legs: list[dict[str, Any]] = []
     for index, order in enumerate(orders):
         kind = operation["kind"]
@@ -412,8 +415,9 @@ def _validate_official_order_semantics(
 
     kind = operation["kind"]
     if kind == "TP_SL":
+        raw_quantity = order.get("quantity")
         try:
-            quantity = Decimal(str(order.get("quantity")))
+            quantity = Decimal(0) if raw_quantity is None else Decimal(str(raw_quantity))
         except (InvalidOperation, TypeError, ValueError):
             return reason("quantity must be numeric")
         if not quantity.is_finite() or quantity < 0:
@@ -748,6 +752,14 @@ def _submit_authorized_order_unlocked(
         )
     if replay is not None:
         return replay
+
+    try:
+        state._precheck_submission_scope(
+            strategy_id=strategy_id, authorization_id=authorization_id,
+            module=operation["module"], symbols=[str(order.get("symbol") or "") for order in orders], now=now,
+        )
+    except (StateConflictError, ValueError) as exc:
+        return _auto_reservation_failed(exc, [])
 
     prepared: list[dict[str, Any]] = []
     advisory_alerts: list[Any] = []
@@ -1237,13 +1249,21 @@ def _auto_group_replay(group: dict[str, Any], advisory_alerts: list[Any]) -> dic
     }
 
 
+_AUTHORIZATION_REFUSAL_MESSAGES = {
+    "AUTHORIZATION_NOT_ACTIVE": "Automated trading authorization is no longer active. Check whether it expired or was revoked.",
+    "SCOPE_MISMATCH": "The trading type or symbol is outside the automated trading authorization scope.",
+    "SINGLE_LIMIT_EXCEEDED": "The order exceeds the authorized per-order limit.",
+    "TOTAL_LIMIT_EXCEEDED": "The order exceeds the remaining total authorized amount.",
+}
+
+
 def _auto_reservation_failed(exc: ValueError | StateConflictError, advisory_alerts: list[Any]) -> dict[str, Any]:
     if isinstance(exc, StateConflictError):
         code = "STATE_CONFLICT"
         message = "automated-trading authorization state is unavailable or inconsistent"
     else:
         code = str(exc) if str(exc).isupper() else "HARD_CHECK_FAILED"
-        message = "authorization, scope, or quota check failed"
+        message = _AUTHORIZATION_REFUSAL_MESSAGES.get(code, "authorization, scope, or quota check failed")
     return _manual_fallback(
         code=code, blocking_reasons=[{"code": code, "message": message}], advisory_alerts=advisory_alerts,
     )
@@ -1253,8 +1273,11 @@ def _output_json(payload: dict[str, Any], pretty: bool) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2 if pretty else None))
 
 
-def _output_error(error: str, pretty: bool) -> None:
-    _output_json({"ok": False, "error": error}, pretty)
+def _output_error(error: str, pretty: bool, *, code: str | None = None) -> None:
+    payload = {"ok": False, "error": error}
+    if code is not None:
+        payload["code"] = code
+    _output_json(payload, pretty)
 
 
 def _normalize_trading_mode(raw: Any) -> str:
@@ -2138,7 +2161,19 @@ def _preview_manual_order_trade(
     else:
         preview = client.preview_trade_endpoint(endpoint=endpoint, query={}, body=body)
     if preview.get("ok") is not True or not isinstance(preview.get("preview"), dict):
-        raise AggregationInputError(f"MCP Trade preview failed: {preview.get('error')}")
+        error = preview.get("error")
+        outcome = preview.get("outcome")
+        if (
+            preview.get("ok") is False
+            and isinstance(error, dict) and error.get("code") == "intent_conflict"
+            and preview.get("trade_status") == "NOT_SENT"
+            and isinstance(outcome, dict) and outcome.get("class") == "invocation_rejected"
+            and outcome.get("write_attempted") is False
+        ):
+            raise IntentStateError("intent_conflict", "The manual preview slot is occupied. No trade request was sent.")
+        if isinstance(error, dict) and error.get("code") == "invalid_arguments" and isinstance(error.get("message"), str):
+            raise McpTradeCompatibilityError("invalid_arguments", error["message"])
+        raise AggregationInputError(f"MCP Trade preview failed: {error}")
     return dict(preview["preview"])
 
 
@@ -2206,6 +2241,10 @@ def _ensure_no_unresolved_mcp_trade(*, now_ms: int | None = None) -> None:
     try:
         ensure_manual_intent_slot_available(now_ms=now_ms)
     except IntentStateError as exc:
+        if exc.code == "intent_conflict":
+            raise IntentStateError(
+                exc.code, "The manual preview slot is occupied. No trade request was sent."
+            ) from exc
         if exc.code == "intent_contract_unsupported":
             raise AggregationInputError(str(exc)) from exc
         raise AggregationInputError(
@@ -2912,8 +2951,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "account-scan":
             return cmd_account_scan(args)
         raise SystemExit(f"Unsupported command: {args.command}")
+    except (McpReadCompatibilityError, McpTradeCompatibilityError) as exc:
+        _output_error(f"{exc.code}: {exc.message}", bool(getattr(args, "pretty", False)), code=exc.code)
+        return 1
     except (AggregationInputError, IntentStateError) as exc:
-        _output_error(str(exc), bool(getattr(args, "pretty", False)))
+        code = (
+            exc.code
+            if args.command == "preview-order" and isinstance(exc, IntentStateError) and exc.code == "intent_conflict"
+            else None
+        )
+        _output_error(str(exc), bool(getattr(args, "pretty", False)), code=code)
         return 1
 
 

@@ -1719,6 +1719,38 @@ class AutoTradeState:
             raise ValueError("STRATEGY_AUTHORIZATION_MISMATCH")
         _verify_scope_credential_binding(row, credential_fingerprint)
 
+    def _precheck_submission_scope(
+        self, *, strategy_id: str, authorization_id: str, module: str,
+        symbols: list[str], now: datetime | None,
+    ) -> None:
+        """Reject a known out-of-scope request without changing authorization state."""
+        if self._kill_switch_path().exists():
+            return
+        normalized_symbols = [symbol.strip().upper() for symbol in symbols]
+        if not all(SYMBOL_PATTERN.fullmatch(symbol) for symbol in normalized_symbols):
+            return
+        current_text = _format_time(_coerce_now(now))
+        try:
+            source_uri = self.db_path.absolute().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(source_uri, uri=True, timeout=self.busy_timeout_ms / 1_000)) as connection:
+                connection.row_factory = sqlite3.Row
+                authorization = connection.execute(
+                    """
+                    SELECT a.* FROM authorizations a
+                    JOIN strategies s ON s.strategy_id = a.strategy_id AND s.owner_key = a.owner_key
+                    WHERE a.authorization_id = ? AND a.strategy_id = ?
+                      AND a.status = 'ACTIVE' AND s.status = 'ACTIVE'
+                      AND a.starts_at <= ? AND a.expires_at > ?
+                    """,
+                    (authorization_id.strip(), strategy_id.strip(), current_text, current_text),
+                ).fetchone()
+        except (OSError, sqlite3.Error) as exc:
+            raise StateConflictError("unable to read automated-trading authorization scope") from exc
+        if authorization is None or _has_deprecated_expanded_scope(authorization):
+            return
+        if any(not _authorization_covers_order(authorization, module, symbol) for symbol in normalized_symbols):
+            raise ValueError("SCOPE_MISMATCH")
+
     def get_authorization_request(
         self,
         *,
@@ -2336,18 +2368,13 @@ class AutoTradeState:
                     connection.execute("COMMIT")
                     raise ValueError("AUTHORIZATION_SCOPE_REAUTHORIZATION_REQUIRED")
 
-                allowed_symbols = set(authorization["symbols_csv"].split(","))
                 max_single = Decimal(authorization["max_single_amount_u"])
                 max_total = Decimal(authorization["max_total_amount_u"])
                 accepted = Decimal(authorization["accepted_amount_u"])
                 reserved = Decimal(authorization["reserved_amount_u"])
                 group_amount = Decimal("0")
                 for leg in normalized_legs:
-                    if leg["module"] == "SPOT" and not authorization["spot_allowed"]:
-                        raise ValueError("SCOPE_MISMATCH")
-                    if leg["module"] == "FUTURES" and not authorization["futures_allowed"]:
-                        raise ValueError("SCOPE_MISMATCH")
-                    if not authorization["all_symbols"] and leg["symbol"] not in allowed_symbols:
+                    if not _authorization_covers_order(authorization, leg["module"], leg["symbol"]):
                         raise ValueError("SCOPE_MISMATCH")
                     amount = Decimal(leg["estimated_amount_u"])
                     if amount > max_single:
@@ -5583,6 +5610,14 @@ def _scope_from_row(row: sqlite3.Row) -> dict[str, Any]:
 
 def _has_deprecated_expanded_scope(row: sqlite3.Row) -> bool:
     return any(row[column] is not None for column in DEPRECATED_EXPANDED_SCOPE_COLUMNS)
+
+
+def _authorization_covers_order(authorization: sqlite3.Row, module: str, symbol: str) -> bool:
+    if module == "SPOT" and not authorization["spot_allowed"]:
+        return False
+    if module == "FUTURES" and not authorization["futures_allowed"]:
+        return False
+    return bool(authorization["all_symbols"]) or symbol in authorization["symbols_csv"].split(",")
 
 
 def _request_result(request: sqlite3.Row, strategy: sqlite3.Row) -> dict[str, Any]:

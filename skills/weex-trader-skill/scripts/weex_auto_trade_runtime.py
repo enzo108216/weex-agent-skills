@@ -329,18 +329,28 @@ class OfficialAutoTradeRuntime:
             )
         )
         symbol_facts.update(symbol_config)
-        symbol_facts["makerFeeRate"] = _maximum_decimal_text(
-            symbol_facts.get("makerFeeRate"),
-            symbol_facts.get("apiMakerFeeRate"),
-            commission.get("makerCommissionRate"),
-            commission.get("apiMakerCommissionRate"),
-        )
-        symbol_facts["takerFeeRate"] = _maximum_decimal_text(
-            symbol_facts.get("takerFeeRate"),
-            symbol_facts.get("apiTakerFeeRate"),
-            commission.get("takerCommissionRate"),
-            commission.get("apiTakerCommissionRate"),
-        )
+        # The signed commission endpoint is bound to the saved account and the requested symbol.
+        api_maker_rate = _decimal(commission.get("apiMakerCommissionRate"))
+        api_taker_rate = _decimal(commission.get("apiTakerCommissionRate"))
+        if (
+            api_maker_rate is not None and 0 <= api_maker_rate <= 1
+            and api_taker_rate is not None and 0 <= api_taker_rate <= 1
+        ):
+            symbol_facts["makerFeeRate"] = _decimal_text(api_maker_rate)
+            symbol_facts["takerFeeRate"] = _decimal_text(api_taker_rate)
+        else:
+            symbol_facts["makerFeeRate"] = _maximum_decimal_text(
+                symbol_facts.get("makerFeeRate"),
+                symbol_facts.get("apiMakerFeeRate"),
+                commission.get("makerCommissionRate"),
+                commission.get("apiMakerCommissionRate"),
+            )
+            symbol_facts["takerFeeRate"] = _maximum_decimal_text(
+                symbol_facts.get("takerFeeRate"),
+                symbol_facts.get("apiTakerFeeRate"),
+                commission.get("takerCommissionRate"),
+                commission.get("apiTakerCommissionRate"),
+            )
         facts: dict[str, Any] = {
             "timestamp_ms": _now_ms(),
             "symbol": symbol_facts,

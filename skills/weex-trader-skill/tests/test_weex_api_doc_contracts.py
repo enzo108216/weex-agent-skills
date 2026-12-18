@@ -351,7 +351,7 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(payload["mapping_version"], "trader-mcp-capability-v2")
 
         candidate = payload["verified_mcp_candidate"]
-        source_commit = "16f2aef0f99711bd47f148537bb39dceb0e35f2e"
+        source_commit = "42478b84761c7d66ddf3ef667c6fc4c249e18a6c"
         self.assertEqual(
             {
                 key: candidate[key]
@@ -377,8 +377,8 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
         self.assertEqual(
             candidate["distribution_sha256"],
             {
-                "wheel": "eb4e7b0027dd944a0b4ae47af8aa02e444cc7f1a39e5b8e7898c00689200de2d",
-                "sdist": "51068c456825287c2a74ce3d679cec86cfaafce277eaab33011b211b025d4376",
+                "wheel": "a34e2e64aa74315ceb766b0df417c902cc1009301fb28209dd3052ba06e14565",
+                "sdist": "b39f02cdb52e301e93b9fcf0759f9c22184894ad1a09fda9aeb6d28f29385ab4",
             },
         )
         for digest in candidate["distribution_sha256"].values():
@@ -429,30 +429,30 @@ class CheckedInDefinitionRegressionTests(unittest.TestCase):
             ("embedded", False, False): {
                 "tool_count": 32,
                 "tool_set_digest": "sha256:d64b85d412ed7a8839a0c8568e1b31a61a78a378e2ea08b7ec59a36441466620",
-                "schema_digest": "sha256:b229235e6b7eb38a8e2d983acba0a6cddf32077fd232159a1abc0ab820a19c28",
-                "manifest_digest": "sha256:c01b92e5758ecffdca90c9b37e9b807024eff4088f63aa04410874fc430db0b8",
-                "boundary_static_manifest_digest": "sha256:53ab3a04ee824e94a389f9d46ff1ef0e718f1d1980c2f9bf55a820f004e055a8",
+                "schema_digest": "sha256:b0d23f4e1621b3a0224bdb99bf168a84714d7658be332e9cd10b08f678199ef1",
+                "manifest_digest": "sha256:9607006c7b1e121386603af2d9832d8fe7b7f15457b2e0cc792784b1c87e19ef",
+                "boundary_static_manifest_digest": "sha256:a7a44c7367d1c487c989793afe339864866875e63f025972c490cf65d43f9e46",
             },
             ("embedded", False, True): {
                 "tool_count": 33,
                 "tool_set_digest": "sha256:e23770e56c7f242450f94ab6f121d6203e4cb3b56723d9d700f289acd2bd1774",
-                "schema_digest": "sha256:80323e55be7df905c44c4eb95555f37e99952f3f99f4608db9fa2568bdfc39fd",
-                "manifest_digest": "sha256:69358a2f695a6b0e5bff595b4e319230b9f69dd12862d3f2d71829a0f047ee35",
-                "boundary_static_manifest_digest": "sha256:9f0c1a49fb82d3c0aea4f563c4bf81b2f2260191d88b7d7781c9697b98701934",
+                "schema_digest": "sha256:7133d7d763727ca28965a26caf5b071cf81c878a44254d78e5737d206ff0e01e",
+                "manifest_digest": "sha256:a84400a161fae8ac74850ce5d85e2871bddfa422def26377f3728e35f18e7578",
+                "boundary_static_manifest_digest": "sha256:a2b1377376380e742c5212be0cb5145a41669cf501b2862f782678630652b914",
             },
             ("embedded", True, False): {
                 "tool_count": 46,
                 "tool_set_digest": "sha256:17af3a61db237808d32c1ed6b108da95838bc6930556fbf95ff1bd6fc44cc869",
-                "schema_digest": "sha256:b395dc665a12206d59387667f35ab8710aa77b023220dc3f3774f7d750150e15",
-                "manifest_digest": "sha256:ac4822e9cb40a3265c0943551aee4fe421814f33328207dd2ebe75aa44074785",
-                "boundary_static_manifest_digest": "sha256:50d968315a0d7bb4f5515a99afe26e372c39f2b06a5a3fb436205a72e1cf280a",
+                "schema_digest": "sha256:19af33ab193953261922844ff9521378720f4b3307265061c064dd0fa9c75127",
+                "manifest_digest": "sha256:64ff47697e46b23e3872ef6043c7346501449a25c94cee7b9b3083fa170723c9",
+                "boundary_static_manifest_digest": "sha256:e0bb5f37e8a27074a85dc86b905b9b086164fe5e1066b44ab4f24db38945d1ae",
             },
             ("embedded", True, True): {
                 "tool_count": 47,
                 "tool_set_digest": "sha256:9a42a97b570fefee183285d3a783217ec4010deb5a07581d3c7eff62035f3c9f",
-                "schema_digest": "sha256:c374a1db57bbedad73fec79873d5b608fd9c1c70fb0f5a29905db730833f187c",
-                "manifest_digest": "sha256:454c674d0366aefad27cd09da1116158bbe653df0fa65e3769156903ec884236",
-                "boundary_static_manifest_digest": "sha256:4c70da1df5748a3cf8afccf2219021b99617bfa9a5698856e287e265963b9d93",
+                "schema_digest": "sha256:69f45ccc36204a5b66b4c4cb6a203a094fe4c3d13750f9e9789675839444d82c",
+                "manifest_digest": "sha256:f03b51e1289e72184384c8924f8b605f7600b5af3d49a92a3a640ded490d559c",
+                "boundary_static_manifest_digest": "sha256:fcb8cf6d92aa4f1cdee6d9171020b41538c382eb26b0bf05b24ecab6db85a08f",
             },
         }
         profiles = candidate["compatibility_profiles"]

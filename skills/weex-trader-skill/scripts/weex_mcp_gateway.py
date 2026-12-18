@@ -436,8 +436,9 @@ def _require_demo_profile_origin(profile: Any, effective_futures_base_url: str) 
     try:
         if effective_futures_base_url == resolve_futures_demo_base_url(profile):
             return
-    except BaseUrlPolicyError:
-        pass
+    except BaseUrlPolicyError as exc:
+        if exc.reason_key == "demo_profile_origin_required":
+            raise McpGatewayError(exc.reason_key, str(exc)) from exc
     raise McpGatewayError(
         "demo_profile_origin_mismatch",
         "Use the futures demo origin configured for the saved profile.",
@@ -1777,6 +1778,15 @@ class LocalMcpGateway:
         except McpGatewayError:
             raise
         except Exception as exc:
+            if (
+                name == "trade_place_order"
+                and isinstance(exc, self._runtime.PreparedMutationError)
+                and exc.args == ("limit order requires price and time_in_force",)
+            ):
+                missing = [field for field in ("price", "time_in_force") if field not in arguments]
+                if missing:
+                    require_current_deadline(monitor_deadline_ms)
+                    raise McpGatewayError("invalid_arguments", f"Limit order requires {' and '.join(missing)}.") from None
             if monitor_deadline_ms is not None:
                 if isinstance(exc, self._runtime.PreparedMutationError) and exc.args == ("credential_invalid",):
                     # This MCP code can also mean other binding failures. Only report expiry when the clock proves it.

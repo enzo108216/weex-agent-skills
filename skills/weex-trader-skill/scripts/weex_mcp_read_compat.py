@@ -8,6 +8,7 @@ import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -109,6 +110,7 @@ def resolve_local_mcp_read_settings(
     explicit_timeout: float | None = None,
     active_product: str | None = None,
     trading_mode: str = "live",
+    signed_demo: bool = True,
     environ: Mapping[str, str] | None = None,
 ) -> LocalMcpReadSettings:
     """Resolve the legacy CLI/profile/environment/default precedence once."""
@@ -148,7 +150,7 @@ def resolve_local_mcp_read_settings(
     )
     try:
         if trading_mode == "demo" and active_product != "spot":
-            saved_demo = resolve_futures_demo_base_url(profile)
+            saved_demo = resolve_futures_demo_base_url(profile, signed=signed_demo, environ=source)
             futures_value = (
                 validate_futures_demo_base_url(explicit_futures_base_url)
                 if explicit_futures_base_url else saved_demo
@@ -158,6 +160,8 @@ def resolve_local_mcp_read_settings(
         spot_base_url = validate_weex_base_url(spot_value, label="spot base URL")
         futures_base_url = validate_weex_base_url(futures_value, label="contract base URL")
     except BaseUrlPolicyError as exc:
+        if exc.reason_key == "demo_profile_origin_required":
+            raise McpReadCompatibilityError(exc.reason_key, str(exc)) from exc
         raise SystemExit(str(exc)) from exc
 
     timeout_value: Any = (
@@ -785,7 +789,7 @@ def _project_typed_account_data(
         commission_rate = data.get("commission_rate")
         if not isinstance(commission_rate, dict) or not isinstance(commission_rate.get("symbol"), str):
             return None
-        return {
+        projected = {
             field: commission_rate[field]
             for field in (
                 "symbol",
@@ -796,6 +800,23 @@ def _project_typed_account_data(
             )
             if field in commission_rate
         }
+        # The Futures REST response can use FeeRate names for the two API rates.
+        for legacy_field, wire_field in (
+            ("apiMakerCommissionRate", "apiMakerFeeRate"),
+            ("apiTakerCommissionRate", "apiTakerFeeRate"),
+        ):
+            if projected.get(legacy_field) not in (None, ""):
+                continue
+            value = commission_rate.get(wire_field)
+            if type(value) not in (int, float, str):
+                continue
+            try:
+                rate = Decimal(str(value))
+            except InvalidOperation:
+                continue
+            if rate.is_finite():
+                projected[legacy_field] = str(rate)
+        return projected
 
     if tool == "account_get_orders":
         orders = data.get("orders")

@@ -958,11 +958,15 @@ class MonitorTaskTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
                 confirmed = self._prepare_and_confirm(task_json, now_ms=1000)
                 cancelled = monitor.cancel_task(confirmed["task_id"], now_ms=2000)
+                self.assertEqual(monitor.cancel_task(confirmed["task_id"], now_ms=3000), cancelled)
                 tasks = monitor.load_tasks()
                 events = monitor.load_events(confirmed["task_id"])
 
         self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual(cancelled.get("cancel_reason"), "monitor_cancelled_by_user")
         self.assertEqual(tasks[0]["status"], "cancelled")
+        self.assertEqual(tasks[0].get("cancel_reason"), "monitor_cancelled_by_user")
+        self.assertEqual(events[-1]["payload"]["task"].get("cancel_reason"), "monitor_cancelled_by_user")
         self.assertEqual(
             [event["event_type"] for event in events],
             ["task_confirmation_rendered", "task_confirmed", "task_cancelled"],
@@ -973,13 +977,15 @@ class MonitorTaskTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}, clear=False):
                 completed = {**self._account_bound_direction_monitor(), "status": "completed"}
                 other = {**completed, "task_id": "mon_legacy_other", "status": "active"}
-                monitor.tasks_path().write_text(json.dumps([completed, other]), encoding="utf-8")
+                cancelled = {**completed, "task_id": "mon_legacy_cancelled", "status": "cancelled"}
+                monitor.tasks_path().write_text(json.dumps([completed, other, cancelled]), encoding="utf-8")
                 with self.assertRaisesRegex(monitor.MonitorInputError, "task_id not found"):
                     monitor.cancel_task("mon_missing", now_ms=1000)
                 self.assertFalse(monitor.db_path().exists())
                 self.assertEqual(monitor.cancel_task(completed["task_id"], now_ms=1001), completed)
+                self.assertEqual(monitor.cancel_task(cancelled["task_id"], now_ms=1002), cancelled)
                 self.assertFalse(monitor.db_path().exists())
-                self.assertEqual(monitor.load_tasks(), [completed, other])
+                self.assertEqual(monitor.load_tasks(), [completed, other, cancelled])
 
     def test_confirmation_text_mentions_task_details_without_internal_flags(self) -> None:
         task_json = {
@@ -1630,6 +1636,41 @@ class MonitorTaskTests(unittest.TestCase):
         self.assertIn("2m", prepared["agent_reporting"]["runtimes"]["openclaw"]["create_job_args"])
         self.assertIn("状态汇报: 每 2 分钟", prepared["confirmation_text"])
 
+    def test_live_confirmation_reports_cadence_without_claiming_a_scheduler(self) -> None:
+        task = self._account_bound_direction_monitor()
+        snapshot = {**MONITOR_ACCOUNT_RECEIPT, "symbol": task["symbol"],
+                    "position_side": task["position_side"], "quantity": "0.001"}
+        for language, interval, expected in (
+            ("zh", None, "状态汇报: 每 1 分钟（当前会话支持定期汇报时）"),
+            ("en", 120, "Status reporting: every 2 minutes if the current session supports scheduled reporting"),
+        ):
+            with (
+                self.subTest(language=language),
+                tempfile.TemporaryDirectory() as tempdir,
+                mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}),
+                mock.patch.object(monitor, "_collect_live_position_confirmation", return_value=snapshot),
+            ):
+                prepared = monitor.prepare_live_confirmation(
+                    task, duration_seconds=180, reporting_interval_seconds=interval, now_ms=1000, language=language,
+                )
+                self.assertIn(expected, prepared["confirmation_text"].splitlines())
+
+    def test_live_confirmation_rejects_invalid_reporting_interval_before_account_read(self) -> None:
+        task = self._account_bound_direction_monitor()
+        snapshot = {**MONITOR_ACCOUNT_RECEIPT, "symbol": task["symbol"],
+                    "position_side": task["position_side"], "quantity": "0.001"}
+        with tempfile.TemporaryDirectory() as tempdir:
+            with (
+                mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}),
+                mock.patch.object(monitor, "_collect_live_position_confirmation", return_value=snapshot) as collect,
+            ):
+                with self.assertRaisesRegex(monitor.MonitorInputError, "whole-minute interval"):
+                    monitor.prepare_live_confirmation(
+                        task, duration_seconds=60, reporting_interval_seconds=90, now_ms=1000,
+                    )
+                collect.assert_not_called()
+                self.assertEqual(monitor.load_tasks(), [])
+
     def test_live_confirmation_text_marks_missing_position_details_as_not_returned(self) -> None:
         task_json = {
             "task_id": "mon_live_confirm_missing_details",
@@ -2208,7 +2249,7 @@ class MonitorTaskTests(unittest.TestCase):
                         result = monitor.run_live_once(confirm_live=True, now_ms=2000)[0]
                     self.assertEqual(result["status"], "review_required")
                     self.assertEqual(result["result"]["reason"], "separated_position_fixed_quantity_unsupported")
-                    self.assertIn("Review the fixed close quantity manually", result["thread_report"])
+                    self.assertIn("请人工核对固定平仓数量", result["thread_report"])
                     self.assertEqual(monitor.load_tasks()[0]["status"], "review_required")
                     runner.assert_not_called()
 
@@ -2226,14 +2267,52 @@ class MonitorTaskTests(unittest.TestCase):
             **({"baseline": {"entry_price": "2000", "quantity": "0.001"}} if order_baseline else {}),
         }
 
-    def _confirm_bound_account(self, task):
+    def _confirm_bound_account(self, task, *, language=None):
         snapshot = {**MONITOR_ACCOUNT_RECEIPT, "symbol": task["symbol"],
                     "position_side": task["position_side"], "quantity": "0.001"}
         with mock.patch.object(monitor, "_collect_live_position_confirmation", return_value=snapshot):
-            prepared = monitor.prepare_live_confirmation(task, duration_seconds=60, now_ms=1000)
+            prepared = monitor.prepare_live_confirmation(task, duration_seconds=60, now_ms=1000, language=language)
         return monitor.confirm_task(
             prepared["task"], confirm_monitor=True, confirmation_token=prepared["confirmation_token"], now_ms=1001,
         )
+
+    def test_confirmation_rejects_malformed_futures_symbol_before_draft_or_account_read(self) -> None:
+        task = self._account_bound_direction_monitor()
+        snapshot = {**MONITOR_ACCOUNT_RECEIPT, "symbol": task["symbol"],
+                    "position_side": task["position_side"], "quantity": "0.001"}
+        with (
+            tempfile.TemporaryDirectory() as tempdir,
+            mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}),
+            mock.patch.object(monitor, "_collect_live_position_confirmation", return_value=snapshot) as collect,
+        ):
+            for prepare, options in (
+                (monitor.prepare_confirmation, {}),
+                (monitor.prepare_live_confirmation, {"duration_seconds": 60}),
+            ):
+                for symbol in ("ETH?USDT", " -_/ ", "ETH\nUSDT"):
+                    with self.subTest(prepare=prepare.__name__, symbol=symbol):
+                        with self.assertRaisesRegex(monitor.MonitorInputError, "Unsupported symbol format"):
+                            prepare({**task, "symbol": symbol}, now_ms=1000, **options)
+            collect.assert_not_called()
+            self.assertFalse(monitor.db_path().exists())
+
+    def test_confirmation_preserves_futures_symbol_aliases(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tempdir,
+            mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}),
+        ):
+            for trading_mode, symbol, expected in (
+                ("live", " btcusdt ", "BTCUSDT"),
+                ("demo", "btcsusdt", "BTCSUSDT"),
+                ("live", "cmt_btcusdt", "CMT_BTCUSDT"),
+                ("demo", "eth/usdt", "ETH/USDT"),
+                ("live", "eth-usdc", "ETH-USDC"),
+                ("live", "btc usdt", "BTC USDT"),
+            ):
+                with self.subTest(trading_mode=trading_mode, symbol=symbol):
+                    task = {**self._account_bound_direction_monitor(), "trading_mode": trading_mode, "symbol": symbol}
+                    prepared = monitor.prepare_confirmation(task, now_ms=1000)
+                    self.assertEqual(prepared["task"]["symbol"], expected)
 
     def test_live_monitor_refuses_rebound_account_or_old_unbound_task(self) -> None:
         task = self._account_bound_direction_monitor()
@@ -2651,9 +2730,56 @@ class MonitorTaskTests(unittest.TestCase):
                         prepared["task"], confirm_monitor=True, confirmation_token=prepared["confirmation_token"],
                         confirm_live=True, duration_seconds=6, sleep_seconds=20, now_ms=2000,
                     )
+                stored, = monitor.load_tasks()
+                events = monitor.load_events(task["task_id"])
         self.assertEqual(tick[0], 6)
         self.assertEqual(delegate.call_count, 1)
         self.assertEqual(result["confirmed_task"]["status"], "cancelled")
+        self.assertEqual(result["confirmed_task"].get("cancel_reason"), "monitor_duration_expired")
+        self.assertEqual(stored.get("cancel_reason"), "monitor_duration_expired")
+        self.assertEqual(events[-1]["payload"]["task"].get("cancel_reason"), "monitor_duration_expired")
+        self.assertEqual(result["loop_result"]["submitted_count"], 0)
+
+    def test_combined_live_loop_preserves_an_already_recorded_cancel_reason(self) -> None:
+        task = self._account_bound_direction_monitor()
+        snapshot = {**MONITOR_ACCOUNT_RECEIPT, "symbol": task["symbol"], "position_side": "LONG", "quantity": "0.001"}
+        account = {**MONITOR_ACCOUNT_RECEIPT, "positions": []}
+        for cancelled_by_user, expected_reason in (
+            (False, "monitor_duration_expired"),
+            (True, "monitor_cancelled_by_user"),
+        ):
+            with self.subTest(cancelled_by_user=cancelled_by_user), tempfile.TemporaryDirectory() as tempdir:
+                tick = [0.0]
+
+                def delegate(command):
+                    self.assertEqual(command[2], "collect-account-risk")
+                    if cancelled_by_user:
+                        monitor.cancel_task(task["task_id"], now_ms=2001)
+                    tick[0] = 6.0
+                    return account
+
+                with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}):
+                    with mock.patch.object(monitor, "_collect_live_position_confirmation", return_value=snapshot):
+                        prepared = monitor.prepare_live_confirmation(task, duration_seconds=6, now_ms=1000)
+                    with (
+                        mock.patch.object(monitor.time, "monotonic", side_effect=lambda: tick[0]),
+                        mock.patch.object(monitor, "_run_json_command", side_effect=delegate) as runner,
+                    ):
+                        result = monitor.confirm_and_run_live_loop(
+                            prepared["task"], confirm_monitor=True, confirmation_token=prepared["confirmation_token"],
+                            confirm_live=True, duration_seconds=6, sleep_seconds=0, now_ms=2000,
+                        )
+                    stored, = monitor.load_tasks()
+                    cancelled, = [event for event in monitor.load_events(task["task_id"])
+                                  if event["event_type"] == "task_cancelled"]
+                runner.assert_called_once()
+                self.assertEqual(result["confirmed_task"]["status"], "cancelled")
+                self.assertEqual(result["confirmed_task"].get("cancel_reason"), expected_reason)
+                self.assertEqual(stored.get("cancel_reason"), expected_reason)
+                self.assertEqual(cancelled["payload"]["task"].get("cancel_reason"), expected_reason)
+                self.assertEqual(result["loop_result"]["submitted_count"], 0)
+                check, = result["loop_result"]["iterations"][0]["results"]
+                self.assertEqual(check["result"]["reason"], expected_reason)
 
     def test_live_revalidation_that_no_longer_matches_keeps_trading_mode_in_report(self) -> None:
         task = {
@@ -2785,8 +2911,8 @@ class MonitorTaskTests(unittest.TestCase):
             },
         )
         self.assertTrue(results[0]["thread_report"].startswith("当前交易环境： 真实盘\n"))
-        self.assertIn("Live close order submitted", results[0]["thread_report"])
-        self.assertIn("Exchange summary", results[0]["thread_report"])
+        self.assertIn("已提交平仓订单", results[0]["thread_report"])
+        self.assertIn("订单号：9001", results[0]["thread_report"])
         self.assertNotIn("avgPrice", results[0]["thread_report"])
         self.assertNotIn("accountBalance", results[0]["thread_report"])
         self.assertEqual(tasks[0]["status"], "completed")
@@ -2981,7 +3107,7 @@ class MonitorTaskTests(unittest.TestCase):
 
         self.assertEqual(results[0]["status"], "completed")
         self.assertTrue(results[0]["thread_report"].startswith("当前交易环境： 模拟盘\n"))
-        self.assertIn("Demo close order submitted", results[0]["thread_report"])
+        self.assertIn("已提交平仓订单", results[0]["thread_report"])
         confirm_command = runner.call_args_list[3].args[0]
         self.assertIn("--confirm-demo", confirm_command)
         self.assertNotIn("--confirm-live", confirm_command)
@@ -3111,6 +3237,234 @@ class MonitorTaskTests(unittest.TestCase):
         self.assertEqual([task["status"] for task in tasks], ["completed", "review_required"])
         self.assertIn("live_execution_skipped", [event["event_type"] for event in duplicate_events])
 
+    def test_preview_intent_conflict_keeps_bound_monitor_and_peer_eligible(self) -> None:
+        task = self._account_bound_direction_monitor()
+        peer = {**task, "task_id": "mon_bound_peer"}
+        account = {
+            **MONITOR_ACCOUNT_RECEIPT, "positions": [
+                {"symbol": task["symbol"], "side": task["position_side"], "quantity": "0.001",
+                 "unrealized_pnl": "1"},
+            ],
+        }
+
+        def delegate(command, **_kwargs):
+            route = command[2]
+            if route == "collect-account-risk":
+                return subprocess.CompletedProcess(command, 0, json.dumps(account), "")
+            self.assertEqual(route, "preview-order")
+            return subprocess.CompletedProcess(command, 1, json.dumps({
+                "ok": False, "code": "intent_conflict", "error": "Manual slot is busy.",
+            }), "")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}):
+                bound = self._confirm_bound_account(task)
+                self._confirm_bound_account(peer)
+                with mock.patch.object(monitor.subprocess, "run", side_effect=delegate) as runner:
+                    results = monitor.run_live_once(confirm_live=True, now_ms=2000)
+                self.assertEqual([call.args[0][2] for call in runner.call_args_list], [
+                    "collect-account-risk", "collect-account-risk", "preview-order",
+                ])
+                self.assertEqual(results[0]["status"], "active")
+                self.assertEqual(results[0]["result"]["reason"], "intent_conflict")
+                restored, untouched_peer = monitor.load_tasks()
+                self.assertEqual(restored, bound)
+                self.assertEqual(untouched_peer["status"], "active")
+                event = monitor.load_events(task["task_id"])[-1]
+                self.assertEqual(event["event_type"], "live_execution_skipped")
+                self.assertEqual(event["payload"]["result"]["reason"], "intent_conflict")
+                with mock.patch.object(monitor, "_run_json_command", side_effect=[
+                    account, account, {"intent_id": "intent-close", "risk_signature": "sig-close"},
+                    {"ok": True, "orderId": "9001"},
+                ]) as runner:
+                    result, = monitor.run_live_once(confirm_live=True, task_id=task["task_id"], now_ms=2001)
+                    self.assertEqual(result["status"], "completed")
+                    self.assertEqual(monitor.run_live_once(confirm_live=True, task_id=task["task_id"], now_ms=2002), [])
+                self.assertEqual([call.args[0][2] for call in runner.call_args_list].count("confirm-order"), 1)
+                self.assertEqual(monitor._load_task_by_id(peer["task_id"])["status"], "review_required")
+
+    def test_preview_intent_conflict_does_not_reactivate_expired_or_cancelled_monitor(self) -> None:
+        task = self._account_bound_direction_monitor()
+        account = {**MONITOR_ACCOUNT_RECEIPT, "positions": [
+            {"symbol": task["symbol"], "side": task["position_side"], "quantity": "0.001",
+             "unrealized_pnl": "1"},
+        ]}
+        for action, reason in (
+            ("expire", "monitor_duration_expired"), ("cancel", "monitor_cancelled_by_user"),
+        ):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tempdir:
+                tick = [0.0]
+
+                def delegate(command, **_kwargs):
+                    route = command[2]
+                    if route == "collect-account-risk":
+                        return subprocess.CompletedProcess(command, 0, json.dumps(account), "")
+                    self.assertEqual(route, "preview-order")
+                    if action == "expire":
+                        tick[0] = 60.0
+                    else:
+                        monitor.cancel_task(task["task_id"], now_ms=2001)
+                    return subprocess.CompletedProcess(command, 1, json.dumps({
+                        "ok": False, "code": "intent_conflict", "error": "Manual slot is busy.",
+                    }), "")
+
+                with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}):
+                    self._confirm_bound_account(task)
+                    with (
+                        mock.patch.object(monitor.time, "monotonic", side_effect=lambda: tick[0]),
+                        mock.patch.object(monitor.subprocess, "run", side_effect=delegate),
+                    ):
+                        result, = monitor.run_live_once(confirm_live=True, now_ms=2000)
+                        self.assertEqual(result["status"], "cancelled")
+                        self.assertEqual(result["result"]["reason"], reason)
+                        self.assertEqual(monitor.run_live_once(confirm_live=True, now_ms=2002), [])
+                    event = monitor.load_events(task["task_id"])[-1]
+                    self.assertEqual(event["event_type"], "live_execution_skipped")
+                    self.assertEqual(event["payload"]["result"]["delegate_error_code"], "intent_conflict")
+
+    def test_only_structured_pre_dispatch_conflicts_are_retryable(self) -> None:
+        task = self._account_bound_direction_monitor()
+        account = {**MONITOR_ACCOUNT_RECEIPT, "positions": [
+            {"symbol": task["symbol"], "side": task["position_side"], "quantity": "0.001",
+             "unrealized_pnl": "1"},
+        ]}
+        for failure_route, payload, reason in (
+            ("preview-order", {"ok": False, "error": "intent_conflict: Manual slot is busy."},
+             "live_order_preview_failed"),
+            ("confirm-order", {"ok": False, "code": "intent_conflict", "error": "Manual slot is busy."},
+             "live_order_confirm_failed"),
+        ):
+            with self.subTest(failure_route=failure_route), tempfile.TemporaryDirectory() as tempdir:
+                def delegate(command, **_kwargs):
+                    route = command[2]
+                    if route == failure_route:
+                        return subprocess.CompletedProcess(command, 1, json.dumps(payload), "")
+                    response = account if route == "collect-account-risk" else {
+                        "intent_id": "intent-close", "risk_signature": "sig-close",
+                    }
+                    return subprocess.CompletedProcess(command, 0, json.dumps(response), "")
+
+                with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}):
+                    self._confirm_bound_account(task)
+                    with mock.patch.object(monitor.subprocess, "run", side_effect=delegate):
+                        result, = monitor.run_live_once(confirm_live=True, now_ms=2000)
+                        self.assertEqual(result["status"], "review_required")
+                        self.assertEqual(result["result"]["reason"], reason)
+                        self.assertEqual(monitor.run_live_once(confirm_live=True, now_ms=2001), [])
+
+    def _run_monitor_with_confirm_response(self, *, returncode, stdout, language="zh"):
+        task = self._account_bound_direction_monitor()
+        account = {**MONITOR_ACCOUNT_RECEIPT, "positions": [
+            {"symbol": task["symbol"], "side": task["position_side"], "quantity": "0.001",
+             "unrealized_pnl": "1"},
+        ]}
+        commands = []
+
+        def delegate(command, **_kwargs):
+            route = command[2]
+            commands.append(route)
+            if route == "confirm-order":
+                return subprocess.CompletedProcess(command, returncode, stdout, "private upstream detail")
+            response = account if route == "collect-account-risk" else {
+                "intent_id": "intent-close", "risk_signature": "sig-close",
+            }
+            return subprocess.CompletedProcess(command, 0, json.dumps(response), "")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}):
+                self._confirm_bound_account(task, language=language)
+                with mock.patch.object(monitor.subprocess, "run", side_effect=delegate):
+                    result, = monitor.run_live_once(confirm_live=True, now_ms=2000)
+                    self.assertEqual(monitor.run_live_once(confirm_live=True, now_ms=2001), [])
+                saved_task, = monitor.load_tasks()
+                self.assertEqual(saved_task["status"], result["status"])
+                event = monitor.load_events(task["task_id"])[-1]
+        self.assertEqual(commands.count("confirm-order"), 1)
+        return result, event, saved_task
+
+    def test_confirm_failure_reports_definite_not_sent_only_from_structured_outcome(self) -> None:
+        outcome = {"class": "not_sent", "write_attempted": False, "grant_disposition": "not_sent_terminal"}
+        result, event, _ = self._run_monitor_with_confirm_response(
+            returncode=1,
+            stdout=json.dumps({
+                "ok": False, "status": "NOT_SENT", "review_required": False,
+                "outcome": {**outcome, "message": "private upstream detail"},
+                "error": {"message": "private upstream detail"},
+            }),
+        )
+        self.assertEqual(result["status"], "review_required")
+        self.assertEqual(result["result"].get("submission_outcome"), "not_sent")
+        self.assertIn("未提交平仓订单", result["thread_report"])
+        self.assertEqual(event["event_type"], "live_order_failed")
+        self.assertEqual(event["payload"]["result"], result["result"])
+        self.assertEqual(event["payload"]["delegate_context"]["confirm_response"]["outcome"], outcome)
+        self.assertNotIn("private upstream detail", json.dumps(event))
+
+    def test_confirm_failure_reports_unknown_for_unverified_or_missing_receipt(self) -> None:
+        for returncode, stdout in (
+            (1, json.dumps({"ok": False, "status": "REVIEW_REQUIRED", "review_required": True,
+                            "outcome": {"class": "unknown", "write_attempted": True,
+                                        "grant_disposition": "review_required"}})),
+            (1, json.dumps({"ok": False, "status": "NOT_SENT"})),
+            (1, json.dumps({"ok": False, "status": "NOT_SENT",
+                            "outcome": {"class": "not_sent", "write_attempted": True,
+                                        "grant_disposition": "not_sent_terminal"}})),
+            (1, "private upstream detail: NOT_SENT"),
+            (0, "private upstream detail: malformed receipt"),
+            (0, "[]"),
+            (0, json.dumps({"ok": True})),
+            (0, json.dumps({"ok": True, "orderId": "9001", "status": "unknown"})),
+            (0, json.dumps({"ok": True, "result": {"orderId": "9001", "status": "definitive_rejection"}})),
+            (1, json.dumps({"ok": False, "status": "NOT_SENT",
+                            "outcome": {"class": "not_sent", "write_attempted": False,
+                                        "grant_disposition": "not_sent_terminal"}})),
+        ):
+            with self.subTest(returncode=returncode, stdout=stdout):
+                result, event, _ = self._run_monitor_with_confirm_response(returncode=returncode, stdout=stdout)
+                self.assertEqual(result["status"], "review_required")
+                self.assertEqual(result["result"].get("submission_outcome"), "unknown")
+                self.assertIn("无法确认平仓订单是否已提交", result["thread_report"])
+                self.assertNotIn("未提交", result["thread_report"])
+                self.assertEqual(event["event_type"], "live_order_failed")
+                self.assertEqual(event["payload"]["result"], result["result"])
+                self.assertNotIn("private upstream detail", json.dumps(event))
+
+    def test_live_close_report_accepts_production_shaped_outcome_without_an_order_id(self) -> None:
+        result, event, _ = self._run_monitor_with_confirm_response(
+            returncode=0,
+            stdout=json.dumps({
+                "ok": True,
+                "outcome": {"class": "accepted", "write_attempted": True, "grant_disposition": "accepted"},
+                "warning": {"message": "private upstream detail"},
+            }),
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(event["payload"]["exchange_response"], {"ok": True, "status": "accepted"})
+        self.assertIn("订单状态：已受理", result["thread_report"])
+        self.assertNotIn("private upstream detail", json.dumps(event))
+
+    def test_live_close_report_uses_confirmation_language_and_selected_receipt_fields(self) -> None:
+        result, event, saved_task = self._run_monitor_with_confirm_response(
+            returncode=0,
+            stdout=json.dumps({
+                "ok": True, "orderId": "9001", "status": "FILLED",
+                "message": "private upstream detail", "accountBalance": "private balance",
+            }),
+            language="en",
+        )
+        self.assertEqual(result["status"], "completed")
+        report = result["thread_report"]
+        self.assertTrue(report.startswith("Current trading mode: real trading\n"))
+        self.assertIn("Live close order submitted", report)
+        self.assertIn("Order ID: 9001", report)
+        self.assertIn("Filled", report)
+        self.assertIn("Trigger: 1 is greater than 0", report)
+        self.assertNotIn("{", report)
+        self.assertNotIn("private upstream detail", report)
+        self.assertNotIn("private balance", report)
+        self.assertIn("Current trading mode: real trading", saved_task["codex_reporting"]["heartbeat_prompt"])
+        self.assertEqual(event["payload"]["exchange_response"], {"ok": True, "order_id": "9001", "status": "FILLED"})
+
     def test_directional_close_ids_stay_stable_without_colliding_for_custom_tasks(self) -> None:
         base_task = self._account_bound_direction_monitor()
         ids = (
@@ -3218,6 +3572,7 @@ class MonitorTaskTests(unittest.TestCase):
                 events = monitor.load_events(task_json["task_id"])
 
         self.assertEqual(result["confirmed_task"]["status"], "cancelled")
+        self.assertEqual(result["confirmed_task"].get("cancel_reason"), "monitor_iteration_budget_exhausted")
         self.assertEqual(result["duration_seconds"], 11.0)
         self.assertEqual(result["loop_result"]["live"], True)
         self.assertEqual(result["loop_result"]["iterations_requested"], 3)
@@ -3227,8 +3582,11 @@ class MonitorTaskTests(unittest.TestCase):
         self.assertIn("mon_pnl_combined", result["reporting"]["heartbeat_prompt"])
         self.assertEqual(runner.call_count, 3)
         self.assertEqual(tasks[0]["status"], "cancelled")
+        self.assertEqual(tasks[0].get("cancel_reason"), "monitor_iteration_budget_exhausted")
         self.assertIn("task_confirmed", [event["event_type"] for event in events])
         self.assertIn("task_cancelled", [event["event_type"] for event in events])
+        cancelled, = [event for event in events if event["event_type"] == "task_cancelled"]
+        self.assertEqual(cancelled["payload"]["task"].get("cancel_reason"), "monitor_iteration_budget_exhausted")
         self.assertNotIn("live_order_submitted", [event["event_type"] for event in events])
 
     def test_live_confirmation_does_not_authorize_a_replacement_position(self) -> None:
@@ -3451,6 +3809,31 @@ class MonitorTaskTests(unittest.TestCase):
         runner.assert_not_called()
         self.assertEqual(tasks[0]["status"], "draft")
         self.assertNotIn("task_confirmed", [event["event_type"] for event in events])
+
+    def test_confirm_and_run_rejects_invalid_reporting_interval_before_consuming_token(self) -> None:
+        task = self._account_bound_direction_monitor()
+        snapshot = {**MONITOR_ACCOUNT_RECEIPT, "symbol": task["symbol"],
+                    "position_side": task["position_side"], "quantity": "0.001"}
+        account = {**MONITOR_ACCOUNT_RECEIPT, "positions": []}
+        with tempfile.TemporaryDirectory() as tempdir:
+            with mock.patch.dict(os.environ, {"WEEX_MONITOR_SKILL_HOME": tempdir}):
+                with mock.patch.object(monitor, "_collect_live_position_confirmation", return_value=snapshot):
+                    prepared = monitor.prepare_live_confirmation(
+                        task, duration_seconds=3, reporting_interval_seconds=120, now_ms=1000,
+                    )
+                run_args = {
+                    "confirm_monitor": True, "confirmation_token": prepared["confirmation_token"],
+                    "confirm_live": True, "duration_seconds": 3, "sleep_seconds": 0, "now_ms": 2000,
+                }
+                with mock.patch.object(monitor, "_run_json_command", return_value=account) as runner:
+                    with self.assertRaisesRegex(monitor.MonitorInputError, "whole-minute interval"):
+                        monitor.confirm_and_run_live_loop(
+                            prepared["task"], reporting_interval_seconds=90, **run_args,
+                        )
+                    runner.assert_not_called()
+                    self.assertEqual(monitor.load_tasks()[0]["status"], "draft")
+                    result = monitor.confirm_and_run_live_loop(prepared["task"], **run_args)
+                self.assertEqual(result["reporting"]["interval_seconds"], 120)
 
     def test_confirm_and_run_live_loop_rejects_plain_confirmation_with_forged_live_snapshot(self) -> None:
         task_json = {

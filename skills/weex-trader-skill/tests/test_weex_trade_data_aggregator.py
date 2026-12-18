@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import sys
 import unittest
@@ -124,23 +125,38 @@ class McpReadBoundaryTests(unittest.TestCase):
 
     def test_public_futures_demo_uses_saved_demo_route_without_credentials(self) -> None:
         fetcher = aggregator.WeexApiFetcher()
-        _, demo, contract_api, resolver, calls = self._fixture_contract_routes()
-        with (
-            mock.patch.object(fetcher, "_contract_module", return_value=contract_api),
-            mock.patch.object(aggregator, "resolve_local_mcp_read_settings", side_effect=resolver),
-        ):
-            result = fetcher._send_contract_request(
-                profile_name="main", endpoint_key="market.get_symbol_price", query={"symbol": "BTCUSDT"},
-                public=True, trading_mode="demo",
-            )
-
-        self.assertEqual(result, {"origin": demo})
-        self.assertEqual(calls, [("market.get_symbol_price", demo, {"symbol": "BTCUSDT"})])
+        _, demo, contract_api, _, calls = self._fixture_contract_routes()
+        profile = contract_api.resolve_runtime_profile.return_value
+        with mock.patch.object(fetcher, "_contract_module", return_value=contract_api):
+            for configured, expected in ((demo, demo), ("", "https://api-sim.weex.com")):
+                with self.subTest(configured=configured):
+                    profile.demo_base_url = configured
+                    result = fetcher._send_contract_request(
+                        profile_name="main", endpoint_key="market.get_symbol_price", query={"symbol": "BTCUSDT"},
+                        public=True, trading_mode="demo",
+                    )
+                    self.assertEqual(result, {"origin": expected})
+                    self.assertEqual(calls[-1], ("market.get_symbol_price", expected, {"symbol": "BTCUSDT"}))
         kwargs = contract_api.WeexContractClient.call_args.kwargs
         self.assertIsNone(kwargs["mcp_read_settings"].profile_id)
         for field in ("api_key", "api_secret", "api_passphrase", "profile_name"):
             self.assertIsNone(kwargs[field])
         contract_api.ensure_private_runtime_ready.assert_not_called()
+
+    def test_demo_account_aggregation_stops_with_a_structured_missing_origin_error(self) -> None:
+        _, _, contract_api, _, _ = self._fixture_contract_routes()
+        contract_api.resolve_runtime_profile.return_value.demo_base_url = None
+        out = io.StringIO()
+        with (
+            mock.patch.object(aggregator.WeexApiFetcher, "_contract_module", return_value=contract_api),
+            mock.patch("sys.stdout", out),
+        ):
+            exit_code = aggregator.main([
+                "collect-account-risk", "--profile", "main", "--market", "futures", "--trading-mode", "demo",
+            ])
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(json.loads(out.getvalue())["code"], "demo_profile_origin_required")
+        contract_api.WeexContractClient.assert_not_called()
 
     def test_public_futures_read_uses_the_named_profile_route_without_credentials(self) -> None:
         fetcher = aggregator.WeexApiFetcher()

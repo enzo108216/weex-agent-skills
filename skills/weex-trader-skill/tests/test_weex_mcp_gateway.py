@@ -1162,6 +1162,24 @@ class LocalMcpGatewayTests(GatewayFixture):
                 self.assertEqual(caught.exception.code, expected)
                 self.assertNotIn(secret, caught.exception.message)
 
+    def test_limit_preview_identifies_missing_time_in_force(self) -> None:
+        gateway, service = self.make_gateway(trade_enabled=True)
+        with (
+            mock.patch.object(
+                service, "prepare_mutation",
+                side_effect=FakePreparedMutationError("limit order requires price and time_in_force"),
+            ),
+            self.assertRaises(self.gateway_module.McpGatewayError) as caught,
+        ):
+            gateway.prepare_mutation("trade_place_order", {
+                "market": "spot", "trading_mode": "live", "symbol": "BTCUSDT",
+                "order_type": "LIMIT", "price": "100", "quantity": "1",
+                "side": "BUY", "client_order_id": "fixture-limit",
+            })
+        self.assertEqual(caught.exception.code, "invalid_arguments")
+        self.assertIn("time_in_force", caught.exception.message)
+        self.assertNotIn("price", caught.exception.message)
+
     def test_serialization_and_ordinary_preview_errors_remain_generic(self) -> None:
         gateway, service, name, arguments, receipt = self._monitor_prepare_fixture()
         module = self.gateway_module

@@ -768,7 +768,7 @@ class AccountTypedProjectionTests(unittest.TestCase):
     def test_account_objects_and_order_variants_keep_the_legacy_shape(self) -> None:
         rate = {"symbol": "BTCUSDT", "makerCommissionRate": "0"}
         self.assertEqual(self.project("account.get_commission_rate", {
-            "commission_rate": {**rate, "apiMakerFeeRate": "0.01", "unknown": "omit"},
+            "commission_rate": {**rate, "unknown": "omit"},
         }), rate)
         config = {"canTrade": True, "canDeposit": False, "canWithdraw": True, "dualSidePosition": False, "updateTime": 1}
         self.assertEqual(self.project("account.get_account_config", {
@@ -793,6 +793,21 @@ class AccountTypedProjectionTests(unittest.TestCase):
         self.assertEqual(self.project("account.get_commission_rate", {
             "commission_rate": {**rates, "apiMakerFeeRate": "0.9", "unknown": "omit"},
         }), rates)
+
+    def test_futures_commission_projects_upstream_api_fee_rates_under_documented_names(self) -> None:
+        manual_rates = {"symbol": "BTCUSDT", "makerCommissionRate": "0.0001", "takerCommissionRate": "0.0001"}
+        for upstream, expected in (
+            (
+                {"apiMakerFeeRate": 0.0001, "apiTakerFeeRate": 0.0001},
+                {"apiMakerCommissionRate": "0.0001", "apiTakerCommissionRate": "0.0001"},
+            ),
+            ({"apiMakerFeeRate": "0", "apiTakerFeeRate": 0}, {"apiMakerCommissionRate": "0", "apiTakerCommissionRate": "0"}),
+            ({"apiMakerFeeRate": None, "apiTakerFeeRate": "0.0002"}, {"apiTakerCommissionRate": "0.0002"}),
+        ):
+            with self.subTest(upstream=upstream):
+                self.assertEqual(self.project("account.get_commission_rate", {
+                    "commission_rate": {**manual_rates, **upstream},
+                }), {**manual_rates, **expected})
 
     def test_paged_account_variants_keep_only_their_confirmed_envelope(self) -> None:
         orders = [{"algoId": "1", "algoStatus": "FINISHED"}]

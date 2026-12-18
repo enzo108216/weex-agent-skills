@@ -1765,6 +1765,51 @@ runpy.run_path(script_path, run_name="__main__")
         upsert_mock.assert_not_called()
         self.assertIn("contract.example.test", str(exc_info.exception))
 
+    def test_profile_cli_saves_the_normalized_demo_origin(self) -> None:
+        import weex_profiles_cli as profiles_cli
+
+        saved = mock.Mock(profile_id="main-id")
+        saved.to_dict.return_value = {"demo_base_url": "https://stg-api-sim.weex.tech"}
+        argv = [
+            "weex_profiles_en.py", "save", "--profile", "main",
+            "--demo-base-url", "https://stg-api-sim.weex.tech:443/",
+        ]
+        out = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(profiles_cli, "_load_runtime_dependencies"),
+            mock.patch.object(profiles_cli, "refresh_agent_records"),
+            mock.patch.object(profiles_cli, "upsert_profile", return_value=saved) as upsert,
+            mock.patch.object(profiles_cli, "secure_store_backend_name", return_value="test"),
+            mock.patch.object(profiles_cli, "metadata_path", return_value="test"),
+            mock.patch.object(profiles_cli, "get_default_profile_id", return_value=None),
+            mock.patch.object(profiles_cli, "get_default_profile_name", return_value=None),
+            mock.patch.object(profiles_cli, "profile_has_credentials_by_id", return_value=True),
+            contextlib.redirect_stdout(out),
+        ):
+            self.assertEqual(profiles_cli.main("en"), 0)
+        self.assertEqual(upsert.call_args.kwargs["demo_base_url"], "https://stg-api-sim.weex.tech")
+        self.assertEqual(json.loads(out.getvalue())["profile"]["demo_base_url"], "https://stg-api-sim.weex.tech")
+
+    def test_profile_cli_rejects_a_live_origin_in_the_demo_field_before_reading_secrets(self) -> None:
+        import weex_profiles_cli as profiles_cli
+
+        argv = [
+            "weex_profiles_zh.py", "save", "--profile", "main",
+            "--demo-base-url", "https://api-contract.weex.com", "--secrets-stdin-json",
+        ]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(profiles_cli, "_load_runtime_dependencies"),
+            mock.patch.object(profiles_cli, "refresh_agent_records"),
+            mock.patch.object(profiles_cli, "secret_values_from_stdin_json") as read_secrets,
+            mock.patch.object(profiles_cli, "upsert_profile") as upsert,
+            self.assertRaisesRegex(SystemExit, "模拟盘 Base URL.*只能填写"),
+        ):
+            profiles_cli.main("zh")
+        read_secrets.assert_not_called()
+        upsert.assert_not_called()
+
     def test_public_spot_cli_bootstraps_agent_state_without_profile_runtime(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             env = os.environ.copy()

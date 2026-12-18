@@ -13,7 +13,7 @@ from typing import Any
 
 from weex_mcp_gateway import LocalMcpGateway
 from weex_url_policy import FUTURES_DEMO_API_ORIGINS
-from weex_mcp_read_compat import McpReadFacade, resolve_local_mcp_read_settings
+from weex_mcp_read_compat import McpReadCompatibilityError, McpReadFacade, resolve_local_mcp_read_settings
 from weex_profile_language import resolve_language
 
 
@@ -2456,7 +2456,7 @@ class WeexApiFetcher:
         ) if profile_name else None
         if profile is not None and mode == "demo":
             futures_base_url = resolve_local_mcp_read_settings(
-                profile=profile, active_product="contract", trading_mode=mode,
+                profile=profile, active_product="contract", trading_mode=mode, signed_demo=False,
             ).futures_base_url
         else:
             futures_base_url = profile.contract_base_url if profile else None
@@ -3322,6 +3322,9 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"Unsupported command: {args.command}")
     except _BoundAccountError as exc:
         _output_json({"ok": False, "code": "monitor_account_binding_mismatch", "error": str(exc)}, args.pretty)
+        return 1
+    except McpReadCompatibilityError as exc:
+        _output_json({"ok": False, "code": exc.code, "error": exc.message}, args.pretty)
         return 1
     except AggregationInputError as exc:
         _output_error(str(exc), bool(getattr(args, "pretty", False)))
